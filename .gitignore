@@ -1,10 +1,5 @@
 target/
 
-native/gen/
-build/
-native/validation/build*/
-__pycache__/
-*.pyc
 *.db
 *.db-shm
 *.db-wal

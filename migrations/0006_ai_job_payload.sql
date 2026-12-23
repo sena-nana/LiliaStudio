@@ -1,0 +1,2 @@
+ALTER TABLE ai_jobs ADD COLUMN input_json TEXT NOT NULL DEFAULT '';
+ALTER TABLE ai_jobs ADD COLUMN references_json TEXT NOT NULL DEFAULT '[]';

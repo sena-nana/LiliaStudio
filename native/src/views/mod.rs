@@ -1,62 +1,326 @@
-//! 16 条路由的页面视图。`page` 按 store 里的当前路由动态切换；
-//! 控制台页面与工作台页面均在本目录各模块内完成布局。
+//! 视图层：只读界面信号并发出消息，不直接访问业务数据。
 
-mod agent;
+mod assistant;
 mod audit;
-mod backup;
-mod diagnostics;
+mod dialogs;
 mod graph;
-mod growth;
-mod help;
-mod home;
-mod indexing;
-mod jobs;
-mod projects;
-mod prompts;
-mod search;
+mod library;
 mod settings;
-mod simulation;
+mod sidebar;
 mod timeline;
 
-use nana_ui::runtime::view::Store;
-use nana_ui::runtime::view::{dynamic, widget, AnyView, IntoView};
-use nana_ui::runtime::{ScrollAxes, ScrollView};
-use nana_ui::RuntimeProgramContext;
+use std::sync::Arc;
 
-use crate::state::{AppMessage, AppState, AppStateStoreFields};
-use crate::Route;
+use ameya_core::services::library::LibraryProjectSnapshot;
+use nana_ui::{
+    css,
+    runtime::{
+        view::{
+            button, column, computed, dynamic, empty_state, entity_ref, row, select, text_area,
+            text_input, widget, AnyView, Computed, DesktopShellElExt, El, EntityRef, IntoProp,
+            IntoView, Signal, Writable,
+        },
+        Activate, Button, CommandPalette, CommandPaletteEvent, CommandPaletteItem, DesktopShell,
+        FormField, IconButton, Icons, LengthSpec, NodeStyle, OverlayHost, ScrollAxes, ScrollView,
+        SearchDropdown, SearchDropdownOption, Select, SelectOption, SemanticColorRole, Stack, Text,
+        WorkspaceModel,
+    },
+    theme::TypeRole,
+    ButtonKind, RegionId, RegionRole, RegionState, WorkspaceLayout,
+};
 
-/// 路由分发：route 变化时重建 primary 分支。
-pub fn page(app: Store<AppState>, _context: RuntimeProgramContext<AppMessage>) -> impl IntoView {
-    widget(ScrollView::new(ScrollAxes::Vertical)).children(dynamic(app.route(), move |route| {
-        let app = app.clone();
-        match route {
-            Route::Home => home::page(app).into_any(),
-            Route::Projects => projects::page(app).into_any(),
-            Route::Growth => growth::page(app).into_any(),
-            Route::Timeline => timeline::page(app).into_any(),
-            Route::Audit => audit::page(app).into_any(),
-            Route::Graph => graph::page(app).into_any(),
-            Route::Search => search::page(app).into_any(),
-            Route::Indexing => indexing::page(app).into_any(),
-            Route::Backup => backup::page(app).into_any(),
-            Route::Simulation => simulation::page(app).into_any(),
-            Route::Agent => agent::page(app).into_any(),
-            Route::Settings => settings::page(app).into_any(),
-            Route::Help => help::page().into_any(),
-            Route::Diagnostics => diagnostics::page(app).into_any(),
-            Route::Jobs => jobs::page(app).into_any(),
-            Route::PromptTemplates => prompts::page(app).into_any(),
+use crate::{
+    message::Msg,
+    ui::{entity_key, objects, send, Area, Kind, Ui},
+};
+
+#[derive(Clone, Copy)]
+pub struct Refs {
+    pub shell: EntityRef<DesktopShell>,
+    pub overlay: EntityRef<OverlayHost>,
+    pub status: EntityRef<Stack>,
+}
+
+impl Refs {
+    pub fn new() -> Self {
+        Self {
+            shell: entity_ref(),
+            overlay: entity_ref(),
+            status: entity_ref(),
         }
+    }
+}
+
+pub fn shell(ui: Ui, refs: Refs) -> impl IntoView {
+    let layout = WorkspaceLayout::new([
+        RegionState::new(RegionId::Resources, RegionRole::Resources)
+            .size(220.0)
+            .min_size(180.0)
+            .max_size(360.0)
+            .collapsible(true)
+            .resizable(true),
+        RegionState::new(RegionId::Primary, RegionRole::Primary)
+            .min_size(480.0)
+            .fill_priority(1),
+    ])
+    .expect("工作区区域 id 唯一");
+    let shell =
+        widget(DesktopShell::from_model(WorkspaceModel::with_layout(layout)).title("Ameya"))
+            .entity_ref(refs.shell)
+            .title_leading(
+                widget(IconButton::new(Icons::Sidebar, "切换侧栏"))
+                    .on_cx(send::<_, Activate>(Msg::ToggleSidebar)),
+            )
+            .navigation(sidebar::sidebar(ui))
+            .primary(page(ui));
+    // 提示层在对话框之上，对话框打开时仍能看到保存失败等提示。
+    widget(Stack::fill_column(0.0)).children((
+        shell,
+        dialogs::layer(ui, refs.overlay),
+        column().entity_ref(refs.status).css(css! {
+            position: fixed; left: 0; top: 0; width: 100%; height: 100%;
+        }),
+    ))
+}
+
+fn page(ui: Ui) -> impl IntoView {
+    #[derive(Clone, PartialEq)]
+    enum Page {
+        Fatal(String),
+        Settings,
+        Empty,
+        Main(Area),
+    }
+    let current = computed(move || {
+        if let Some(error) = ui.fatal.get() {
+            return Page::Fatal(error);
+        }
+        match ui.area.get() {
+            Area::Settings => Page::Settings,
+            _ if ui.project_id.with(Option::is_none) => Page::Empty,
+            area => Page::Main(area),
+        }
+    });
+    widget(Stack::fill_column(0.0)).children(dynamic(current, move |page| match page {
+        Page::Fatal(error) => centered(
+            empty_state("无法打开本地数据")
+                .message(Some(Arc::from(error.as_str())))
+                .icon(Icons::AlertTriangle),
+        ),
+        Page::Settings => settings::page(ui).into_any(),
+        Page::Empty => welcome(),
+        Page::Main(Area::Graph) => graph::page(ui).into_any(),
+        Page::Main(Area::Timeline) => timeline::page(ui).into_any(),
+        Page::Main(Area::Audit) => audit::page(ui).into_any(),
+        Page::Main(Area::Assistant) => assistant::page(ui).into_any(),
+        Page::Main(_) => library::page(ui).into_any(),
     }))
 }
 
-/// 定宽竖直面板：多栏工作台里给每栏显式宽度，避免栏内输入控件把
-/// 同行兄弟挤出窗口（NanaUI 布局在 Shrink 行里不收缩子项）。
-pub(crate) fn pane(width: f32, view: impl IntoView) -> AnyView {
-    widget(nana_ui::runtime::Stack::column(0.0).with_layout(|layout| {
-        layout.width = Some(nana_ui::runtime::LengthSpec::Px(width));
-    }))
-    .children(view)
-    .into_any()
+fn welcome() -> AnyView {
+    centered(
+        empty_state("从一个项目开始")
+            .message(Some(Arc::from(
+                "项目保存在本机。可以新建空项目，或先用示例项目了解资料、图谱和审计如何配合。",
+            )))
+            .icon(Icons::Workspace)
+            .action(row().gap(8).children((
+                primary("新建项目", Msg::EditProject { create: true }),
+                action("打开示例项目", Msg::CreateSample),
+                action("导入归档", Msg::Import),
+            ))),
+    )
+}
+
+pub fn command_palette(items: Vec<CommandPaletteItem>) -> impl IntoView {
+    widget(
+        CommandPalette::new("搜索与命令", items)
+            .filtered_items(true)
+            .placeholder("搜索对象或命令")
+            .empty_label("没有匹配的对象或命令"),
+    )
+    .on_cx(|_, event: &CommandPaletteEvent, cx| {
+        cx.dispatch_program_all(Msg::Palette(event.clone()));
+    })
+}
+
+// ---- 共用的小部件 ----
+
+fn action(label: impl IntoProp<String>, message: Msg) -> El<Button> {
+    button(label)
+        .kind(ButtonKind::Subtle)
+        .on_cx(send::<_, Activate>(message))
+}
+
+fn primary(label: impl IntoProp<String>, message: Msg) -> El<Button> {
+    action(label, message).kind(ButtonKind::Primary)
+}
+
+fn quiet(label: impl IntoProp<String>, message: Msg) -> El<Button> {
+    action(label, message).kind(ButtonKind::Ghost)
+}
+
+fn typed(value: impl IntoProp<String>, role: TypeRole, color: SemanticColorRole) -> El<Text> {
+    widget(Text::new("").role(role).color(color)).value(value)
+}
+
+fn heading(value: impl IntoProp<String>) -> El<Text> {
+    typed(value, TypeRole::Heading, SemanticColorRole::Text)
+}
+
+fn section(value: impl IntoProp<String>) -> El<Text> {
+    typed(value, TypeRole::Section, SemanticColorRole::Text)
+}
+
+fn muted(value: impl IntoProp<String>) -> El<Text> {
+    typed(value, TypeRole::Meta, SemanticColorRole::Muted)
+}
+
+fn body(value: impl IntoProp<String>) -> El<Text> {
+    typed(value, TypeRole::Body, SemanticColorRole::Text)
+}
+
+/// 页面顶栏：左侧标题，右侧操作。
+fn page_header(title: impl IntoProp<String>, tools: impl IntoView) -> impl IntoView {
+    row()
+        .css(css! {
+            align-items: center; justify-content: space-between; gap: 12px;
+            padding: 0 16px; height: 48px; flex-shrink: 0; width: 100%;
+            border-bottom: 1px solid var(--nana-border-soft);
+        })
+        .children((
+            column()
+                .css(css! { flex-grow: 1; flex-basis: 0; min-width: 0; })
+                .children(heading(title)),
+            tools,
+        ))
+}
+
+fn scroll(content: impl IntoView) -> impl IntoView {
+    widget(ScrollView::new(ScrollAxes::Vertical))
+        .css(css! { flex-grow: 1; min-height: 0; width: 100%; })
+        .children(content)
+}
+
+fn filled() -> NodeStyle {
+    let mut style = NodeStyle::default();
+    let layout = Arc::make_mut(&mut style.layout);
+    layout.width = Some(LengthSpec::Fill);
+    layout.height = Some(LengthSpec::Fill);
+    style
+}
+
+fn centered(content: impl IntoView) -> AnyView {
+    column()
+        .css(css! {
+            align-items: center; justify-content: center;
+            width: 100%; height: 100%; flex-grow: 1; padding: 24px;
+        })
+        .children(column().css(css! { max-width: 480px; }).children(content))
+        .into_any()
+}
+
+fn field(label: &'static str, control: impl IntoView) -> El<FormField> {
+    widget(FormField::new(label))
+        .css(css! { width: 100%; min-width: 0; })
+        .control(control)
+}
+
+fn line_field(
+    label: &'static str,
+    placeholder: &'static str,
+    value: impl Writable<String>,
+) -> El<FormField> {
+    field(label, line_input(label, placeholder, value))
+}
+
+fn line_input(
+    label: &'static str,
+    placeholder: &'static str,
+    value: impl Writable<String>,
+) -> impl IntoView {
+    text_input()
+        .label(Some(Arc::from(label)))
+        .placeholder(Arc::from(placeholder))
+        .model(value)
+        .width(Some(LengthSpec::Fill))
+}
+
+fn area_field(
+    label: &'static str,
+    placeholder: &'static str,
+    height: f32,
+    value: impl Writable<String>,
+) -> El<FormField> {
+    field(
+        label,
+        text_area()
+            .label(Some(Arc::from(label)))
+            .placeholder(Arc::from(placeholder))
+            .model(value)
+            .width(Some(LengthSpec::Fill))
+            .height(Some(LengthSpec::Px(height))),
+    )
+}
+
+fn pair(left: impl IntoView, right: impl IntoView) -> impl IntoView {
+    let half = || column().css(css! { flex-grow: 1; flex-basis: 0; min-width: 0; });
+    row()
+        .css(css! { gap: 12px; width: 100%; align-items: flex-start; })
+        .children((half().children(left), half().children(right)))
+}
+
+fn choice(
+    label: &'static str,
+    options: impl IntoProp<Vec<SelectOption>>,
+    value: impl Writable<Option<Arc<str>>>,
+) -> El<Select> {
+    select()
+        .label(Some(Arc::from(label)))
+        .options(options)
+        .model(value)
+        .width(Some(LengthSpec::Px(180.0)))
+}
+
+/// 按名称搜索的对象选择器，选项随资料库更新。
+fn object_picker(
+    ui: Ui,
+    placeholder: &'static str,
+    accepts: impl Fn(Kind, &str) -> bool + Send + Copy + 'static,
+    selected: impl Fn() -> Option<Arc<str>> + Send + 'static,
+) -> El<SearchDropdown> {
+    let options = object_options(ui, accepts);
+    widget(SearchDropdown::new(None::<Arc<str>>).placeholder(placeholder)).bind(move |view| {
+        view.options = options.get();
+        view.value = selected();
+    })
+}
+
+fn object_options(
+    ui: Ui,
+    accepts: impl Fn(Kind, &str) -> bool + Send + Copy + 'static,
+) -> Computed<Vec<SearchDropdownOption>> {
+    computed(move || {
+        ui.library.with(|library: &LibraryProjectSnapshot| {
+            objects(library)
+                .into_iter()
+                .filter(|row| accepts(row.kind, &entity_key(&row.entity)))
+                .map(|row| {
+                    SearchDropdownOption::new(entity_key(&row.entity), row.title)
+                        .hint(row.kind.label())
+                })
+                .collect::<Vec<_>>()
+        })
+    })
+}
+
+fn is<T: PartialEq + Copy + Send + 'static>(
+    current: Signal<T>,
+    value: T,
+) -> impl Fn() -> bool + Send + 'static {
+    move || current.get() == value
+}
+
+fn time(stamp: &str) -> String {
+    stamp.get(..16).unwrap_or(stamp).replace('T', " ")
 }

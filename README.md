@@ -1,39 +1,27 @@
 # Ameya
 
-Ameya is a Windows-first worldbuilding and character logic tool.
+Ameya 是本地优先的世界观与角色逻辑工作台，用 Rust 和 [NanaUI](https://github.com/sena-nana/NanaUI) 编写，主要面向 Windows。
 
-## Architecture
+## 功能
 
-- `src/`, `migrations/`, and `tests/` form the root Rust application core.
-- `native/` is the NanaUI view/builder host and desktop entry point.
+- **资料**：词条、角色、事件、规则，以及它们之间的关系；角色可记录由事件引起的特质变化。
+- **图谱**：按类型和邻域查看关系网，点击节点直接打开对象。
+- **时间线**：按顺序排列事件，可只看某个角色参与的事件。
+- **审计**：找出互相冲突的规则和缺失的设定，并给出处理建议。
+- **助手**：基于项目资料提问和推演情境，回答附带引用，可存为词条；任务在后台运行，可取消和重试。
+- **搜索**：`Ctrl K` 在整个项目里查找对象和命令。
+- **设置**：AI 服务、提示词模板、向量索引、导入导出、回收站和外观。
 
-The repository is a native NanaUI application. There is no browser compatibility layer, web frontend, or intermediate backend package boundary.
+AI 服务默认全部关闭，启用后提问和推演才会把检索到的资料片段发送给所选服务。API 密钥保存在系统凭据库，不写入项目数据。
 
-## Development
+## 开发
 
-Requirements:
-
-- Rust stable toolchain
-- CMake (for headless layout validation)
-- Windows NanaUI hosted dependencies for desktop builds
-
-Common commands:
-
-```powershell
-cargo test --workspace
-cargo check -p ameya-nana --features nana-runtime
-cmake -S native/validation -B build/native-validation -G "Visual Studio 17 2022" -A x64
-cmake --build build/native-validation --config Debug
-ctest --test-dir build/native-validation -C Debug --output-on-failure
+```bash
+cargo run -p ameya-nana
 ```
 
-## Current Capabilities
+```bash
+cargo test --workspace
+```
 
-- Local projects, entries, characters, events, axioms, and relation libraries.
-- Search, graph, timeline, and JSON import/export workflows.
-- Optional AI providers, prompt templates, text chunking, vector retrieval, and RAG context packs.
-- Logic audit, character growth, simulation, diagnostics, and help workflows.
-
-## Native host integration
-
-NanaUI owns the application window, view tree, layout, and command boundary. The native host dispatches typed commands to the root Rust core and does not depend on a browser runtime.
+目录结构、系统依赖和测试方式见[开发指南](docs/guide/development.md)，整体结构、取舍和待办见[架构说明](docs/architecture.md)。

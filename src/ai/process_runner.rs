@@ -1,5 +1,5 @@
 use std::{
-    io::Read,
+    io::{Read, Write},
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -12,6 +12,7 @@ pub struct ProcessRunSpec {
     pub program: String,
     pub args: Vec<String>,
     pub working_dir: Option<String>,
+    pub stdin: Option<String>,
     pub timeout: Duration,
 }
 
@@ -92,17 +93,34 @@ pub fn run_process_until_cancelled(
 ) -> Result<ProcessRunOutput, ProcessRunError> {
     let mut command = Command::new(&spec.program);
     command.args(&spec.args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // 桌面程序没有控制台，子进程不应弹出黑窗。
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     if let Some(working_dir) = &spec.working_dir {
         command.current_dir(working_dir);
     }
     command
-        .stdin(Stdio::null())
+        .stdin(if spec.stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
     let mut child = command
         .spawn()
         .map_err(|error| ProcessRunError::spawn_failed(error.to_string()))?;
+    if let (Some(mut pipe), Some(input)) = (child.stdin.take(), spec.stdin.clone()) {
+        // 子进程可能不读完输入就退出，写入失败以退出码为准。
+        thread::spawn(move || {
+            let _ = pipe.write_all(input.as_bytes());
+        });
+    }
     let stdout = child
         .stdout
         .take()

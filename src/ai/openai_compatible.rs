@@ -169,6 +169,9 @@ where
     }
 }
 
+/// 长文本生成可能需要数分钟；上限用于避免失联的服务一直占住任务队列。
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct UreqOpenAiTransport;
 
@@ -178,6 +181,7 @@ impl OpenAiTransport for UreqOpenAiTransport {
             .map_err(|error| ProviderError::invalid_response(error.to_string()))?;
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .timeout_global(Some(REQUEST_TIMEOUT))
             .build()
             .into();
         let response = agent

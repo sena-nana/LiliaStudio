@@ -96,7 +96,7 @@ fn relation_neighborhood_includes_forward_and_reverse_edges() {
 }
 
 #[test]
-fn relation_suggestions_filter_existing_relations_and_keep_structured_sources() {
+fn relation_suggestions_skip_objects_already_linked_through_an_event() {
     let connection = migrated_memory_database();
     let project = ProjectRepository::new(&connection)
         .create(ProjectDraft {
@@ -106,13 +106,12 @@ fn relation_suggestions_filter_existing_relations_and_keep_structured_sources() 
         .unwrap();
     let characters = CharacterRepository::new(&connection);
     let events = EventRepository::new(&connection);
-    let relations = RelationRepository::new(&connection);
     let character = characters
         .create(CharacterDraft {
             project_id: project.id.clone(),
             name: "椎名".into(),
             aliases: vec![],
-            summary: String::new(),
+            summary: "参加过围城战".into(),
             appearance: String::new(),
             goals: String::new(),
             motivations: String::new(),
@@ -126,7 +125,7 @@ fn relation_suggestions_filter_existing_relations_and_keep_structured_sources() 
             EventDraft {
                 project_id: project.id.clone(),
                 title: "围城战".into(),
-                description: String::new(),
+                description: "守住 潮汐城 北门".into(),
                 time_label: "冬季".into(),
                 sort_key: 1,
                 start_label: String::new(),
@@ -144,38 +143,7 @@ fn relation_suggestions_filter_existing_relations_and_keep_structured_sources() 
         )
         .unwrap();
 
-    let first = relation_suggestions(
-        &connection,
-        &project.id,
-        EntityRef {
-            entity_type: "character".into(),
-            entity_id: character.id.clone(),
-        },
-    )
-    .unwrap();
-    assert!(first
-        .iter()
-        .any(|suggestion| suggestion.target.entity_id == event.id
-            && suggestion.relation_type == "参与事件"));
-
-    relations
-        .create(RelationDraft {
-            project_id: project.id.clone(),
-            source: EntityRef {
-                entity_type: "character".into(),
-                entity_id: character.id.clone(),
-            },
-            target: EntityRef {
-                entity_type: "event".into(),
-                entity_id: event.id.clone(),
-            },
-            relation_type: "参与事件".into(),
-            description: String::new(),
-            confidence: 1.0,
-            directed: true,
-        })
-        .unwrap();
-    let filtered = relation_suggestions(
+    let suggestions = relation_suggestions(
         &connection,
         &project.id,
         EntityRef {
@@ -184,10 +152,9 @@ fn relation_suggestions_filter_existing_relations_and_keep_structured_sources() 
         },
     )
     .unwrap();
-    assert!(!filtered
+    assert!(suggestions
         .iter()
-        .any(|suggestion| suggestion.target.entity_id == event.id
-            && suggestion.relation_type == "参与事件"));
+        .all(|suggestion| suggestion.target.entity_id != event.id));
 }
 
 #[test]

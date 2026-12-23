@@ -114,6 +114,14 @@ impl<'a> AxiomRepository<'a> {
         Ok(())
     }
 
+    pub fn restore(&self, id: &str) -> rusqlite::Result<()> {
+        self.connection.execute(
+            "UPDATE axioms SET deleted_at = NULL, updated_at = ?2 WHERE id = ?1",
+            params![id, now()],
+        )?;
+        Ok(())
+    }
+
     pub fn get(&self, id: &str) -> rusqlite::Result<Option<Axiom>> {
         self.connection
             .query_row(

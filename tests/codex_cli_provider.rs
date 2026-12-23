@@ -80,9 +80,7 @@ fn codex_prompt_uses_rendered_template_and_returns_stdout_text() {
     let requests = runner.requests();
     assert_eq!(requests[1].program, "codex");
     assert_eq!(requests[1].args[0], "exec");
-    assert!(requests[1]
-        .args
-        .contains(&"Return the word ok.".to_string()));
+    assert_eq!(requests[1].stdin.as_deref(), Some("Return the word ok."));
 }
 
 #[test]

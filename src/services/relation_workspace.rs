@@ -8,7 +8,7 @@ use crate::domain::{
     character::CharacterRepository,
     entry::EntryRepository,
     entry_rich_text::entry_rich_text_to_plain_text,
-    event::{Event, EventParticipant, EventRepository},
+    event::{EventParticipant, EventRepository},
     relation::{EntityRef, Relation, RelationRepository},
 };
 
@@ -47,7 +47,6 @@ pub struct RelationNeighborhood {
 }
 
 struct ProjectEntities {
-    events: Vec<Event>,
     axioms: Vec<Axiom>,
     summaries: HashMap<String, EntitySummary>,
 }
@@ -110,16 +109,10 @@ pub fn relation_suggestions(
 ) -> rusqlite::Result<Vec<RelationSuggestion>> {
     let entities = load_project_entities(connection, project_id)?;
     let relations = RelationRepository::new(connection).list_project(project_id)?;
-    let existing_pairs = existing_relation_pairs(&relations);
+    let participants = EventRepository::new(connection).list_project_participants(project_id)?;
+    let existing_pairs = existing_pairs(&relations, &participants);
     let mut suggestions = Vec::new();
 
-    add_event_participant_suggestions(
-        connection,
-        &target,
-        &entities,
-        &existing_pairs,
-        &mut suggestions,
-    )?;
     add_axiom_source_suggestions(&target, &entities, &existing_pairs, &mut suggestions);
     add_text_affinity_suggestions(&target, &entities, &existing_pairs, &mut suggestions);
 
@@ -213,11 +206,7 @@ fn load_project_entities(
         );
     }
 
-    Ok(ProjectEntities {
-        events,
-        axioms,
-        summaries,
-    })
+    Ok(ProjectEntities { axioms, summaries })
 }
 
 fn neighborhood_edges(relations: &[Relation], target: &EntityRef, depth: usize) -> Vec<Relation> {
@@ -241,59 +230,6 @@ fn neighborhood_edges(relations: &[Relation], target: &EntityRef, depth: usize) 
         frontier = next;
     }
     selected
-}
-
-fn add_event_participant_suggestions(
-    connection: &Connection,
-    target: &EntityRef,
-    entities: &ProjectEntities,
-    existing_pairs: &HashSet<String>,
-    suggestions: &mut Vec<RelationSuggestion>,
-) -> rusqlite::Result<()> {
-    let event_repository = EventRepository::new(connection);
-    match target.entity_type.as_str() {
-        "event" => {
-            for participant in event_repository.list_participants(&target.entity_id)? {
-                push_suggestion(
-                    suggestions,
-                    existing_pairs,
-                    EntityRef {
-                        entity_type: participant.entity_type,
-                        entity_id: participant.entity_id,
-                    },
-                    target.clone(),
-                    "参与事件",
-                    "事件参与者",
-                    0.95,
-                    "高",
-                );
-            }
-        }
-        _ => {
-            for event in &entities.events {
-                if event_repository
-                    .list_participants(&event.id)?
-                    .into_iter()
-                    .any(|participant| participant_matches(&participant, target))
-                {
-                    push_suggestion(
-                        suggestions,
-                        existing_pairs,
-                        target.clone(),
-                        EntityRef {
-                            entity_type: "event".into(),
-                            entity_id: event.id.clone(),
-                        },
-                        "参与事件",
-                        "同一事件参与者",
-                        0.95,
-                        "高",
-                    );
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 fn add_axiom_source_suggestions(
@@ -351,27 +287,28 @@ fn add_text_affinity_suggestions(
     let Some(center) = entities.summaries.get(&entity_key(target)) else {
         return;
     };
-    let center_tokens = semantic_tokens(&format!(
-        "{} {} {}",
-        center.title, center.subtitle, center.summary
-    ));
-    if center_tokens.is_empty() {
-        return;
-    }
+    let center_text = summary_text(center);
+    let center_tokens = semantic_tokens(&center_text);
 
     for candidate in entities.summaries.values() {
         if candidate.entity_type == target.entity_type && candidate.entity_id == target.entity_id {
             continue;
         }
-        let candidate_tokens = semantic_tokens(&format!(
-            "{} {} {}",
-            candidate.title, candidate.subtitle, candidate.summary
-        ));
-        let overlap = center_tokens.intersection(&candidate_tokens).count();
-        if overlap == 0 {
+        let candidate_text = summary_text(candidate);
+        // 中文正文没有词间空格，分词重合之外还要看是否直接提到对方的名字。
+        let mentioned =
+            mentions(&center_text, &candidate.title) || mentions(&candidate_text, &center.title);
+        let overlap = center_tokens
+            .intersection(&semantic_tokens(&candidate_text))
+            .count();
+        if overlap == 0 && !mentioned {
             continue;
         }
-        let confidence = (0.55 + (overlap as f64 * 0.08)).min(0.82);
+        let (confidence, reason) = if mentioned {
+            (0.85, "文中提到对方")
+        } else {
+            ((0.55 + (overlap as f64 * 0.08)).min(0.82), "有相同的设定词")
+        };
         push_suggestion(
             suggestions,
             existing_pairs,
@@ -381,7 +318,7 @@ fn add_text_affinity_suggestions(
                 entity_id: candidate.entity_id.clone(),
             },
             "语义相关",
-            "相关设定",
+            reason,
             confidence,
             if confidence >= 0.75 { "高" } else { "中" },
         );
@@ -441,16 +378,29 @@ fn missing_items(
     missing
 }
 
-fn existing_relation_pairs(relations: &[Relation]) -> HashSet<String> {
-    relations
-        .iter()
-        .flat_map(|relation| {
-            [
-                relation_pair_key(&relation.source, &relation.target),
-                relation_pair_key(&relation.target, &relation.source),
-            ]
-        })
-        .collect()
+/// 已有关系和事件参与都算已连接，不再作为建议重复给出。
+fn existing_pairs(relations: &[Relation], participants: &[EventParticipant]) -> HashSet<String> {
+    let mut pairs = HashSet::new();
+    let mut connect = |left: &EntityRef, right: &EntityRef| {
+        pairs.insert(relation_pair_key(left, right));
+        pairs.insert(relation_pair_key(right, left));
+    };
+    for relation in relations {
+        connect(&relation.source, &relation.target);
+    }
+    for participant in participants {
+        connect(
+            &EntityRef {
+                entity_type: participant.entity_type.clone(),
+                entity_id: participant.entity_id.clone(),
+            },
+            &EntityRef {
+                entity_type: "event".into(),
+                entity_id: participant.event_id.clone(),
+            },
+        );
+    }
+    pairs
 }
 
 fn relation_pair_key(source: &EntityRef, target: &EntityRef) -> String {
@@ -463,10 +413,6 @@ fn entity_key(entity: &EntityRef) -> String {
 
 fn touches(relation: &Relation, entity: &EntityRef) -> bool {
     relation.source == *entity || relation.target == *entity
-}
-
-fn participant_matches(participant: &EventParticipant, target: &EntityRef) -> bool {
-    participant.entity_type == target.entity_type && participant.entity_id == target.entity_id
 }
 
 fn missing_summary(entity: &EntityRef) -> EntitySummary {
@@ -490,6 +436,14 @@ fn summary_from_key(key: &str) -> EntitySummary {
         subtitle: String::new(),
         summary: String::new(),
     }
+}
+
+fn summary_text(entity: &EntitySummary) -> String {
+    format!("{} {} {}", entity.title, entity.subtitle, entity.summary)
+}
+
+fn mentions(text: &str, title: &str) -> bool {
+    title.chars().count() >= 2 && text.contains(title)
 }
 
 fn semantic_tokens(text: &str) -> HashSet<String> {

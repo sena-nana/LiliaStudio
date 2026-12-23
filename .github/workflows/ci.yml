@@ -18,9 +18,46 @@ concurrency:
 
 jobs:
   verify:
-    name: Verify LiliaStudio
+    name: Verify on Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      # 界面测试在离屏窗口里渲染，需要软件 Vulkan（lavapipe）。
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers libxkbcommon-dev libwayland-dev libdbus-1-dev libfontconfig1-dev pkg-config fonts-noto-cjk
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Cache Rust
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Test core and UI
+        run: cargo test --workspace --locked
+
+  windows:
+    name: Build on Windows
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout
@@ -40,17 +77,8 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      - name: Verify NanaUI native layout
-        shell: pwsh
-        run: |
-          cmake -S native -B build/native-validation
-          cmake --build build/native-validation --config Debug
-          ctest --test-dir build/native-validation --output-on-failure -C Debug
+      - name: Test core
+        run: cargo test -p ameya-core --locked
 
-      - name: Verify Rust workspace
-        run: cargo test --workspace
-
-      - name: Verify NanaUI host
-        run: |
-          cargo test --manifest-path native/Cargo.toml
-          cargo check --manifest-path native/Cargo.toml --features nana-runtime
+      - name: Build desktop app
+        run: cargo build -p ameya-nana --locked

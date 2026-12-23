@@ -162,6 +162,14 @@ impl<'a> EventRepository<'a> {
         Ok(())
     }
 
+    pub fn restore(&self, id: &str) -> rusqlite::Result<()> {
+        self.connection.execute(
+            "UPDATE events SET deleted_at = NULL, updated_at = ?2 WHERE id = ?1",
+            params![id, now()],
+        )?;
+        Ok(())
+    }
+
     pub fn get(&self, id: &str) -> rusqlite::Result<Option<Event>> {
         self.connection
             .query_row(
@@ -199,6 +207,23 @@ impl<'a> EventRepository<'a> {
         Ok(())
     }
 
+    pub fn list_project_participants(
+        &self,
+        project_id: &str,
+    ) -> rusqlite::Result<Vec<EventParticipant>> {
+        let mut statement = self.connection.prepare(
+            "SELECT p.id, p.event_id, p.entity_type, p.entity_id, p.role, p.created_at
+             FROM event_participants p
+             JOIN events e ON e.id = p.event_id
+             WHERE e.project_id = ?1 AND e.deleted_at IS NULL
+             ORDER BY p.created_at ASC",
+        )?;
+        let participants = statement
+            .query_map(params![project_id], map_participant)?
+            .collect();
+        participants
+    }
+
     pub fn list_participants(&self, event_id: &str) -> rusqlite::Result<Vec<EventParticipant>> {
         let mut statement = self.connection.prepare(
             "SELECT id, event_id, entity_type, entity_id, role, created_at
@@ -207,19 +232,21 @@ impl<'a> EventRepository<'a> {
              ORDER BY created_at ASC",
         )?;
         let participants = statement
-            .query_map(params![event_id], |row| {
-                Ok(EventParticipant {
-                    id: row.get(0)?,
-                    event_id: row.get(1)?,
-                    entity_type: row.get(2)?,
-                    entity_id: row.get(3)?,
-                    role: row.get(4)?,
-                    created_at: row.get(5)?,
-                })
-            })?
+            .query_map(params![event_id], map_participant)?
             .collect();
         participants
     }
+}
+
+fn map_participant(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventParticipant> {
+    Ok(EventParticipant {
+        id: row.get(0)?,
+        event_id: row.get(1)?,
+        entity_type: row.get(2)?,
+        entity_id: row.get(3)?,
+        role: row.get(4)?,
+        created_at: row.get(5)?,
+    })
 }
 
 fn map_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {

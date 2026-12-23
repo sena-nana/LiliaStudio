@@ -1,0 +1,141 @@
+use std::path::PathBuf;
+
+use ameya_core::{
+    ai::settings::AiProviderKind, domain::relation::EntityRef, services::search::SearchResult,
+    studio::ThemePreference,
+};
+use nana_ui::runtime::CommandPaletteEvent;
+
+use crate::ui::{Area, Kind, SettingsPage};
+
+#[derive(Debug, Clone)]
+pub enum Msg {
+    Go(Area),
+    ShowKind(Kind),
+    ToggleSidebar,
+
+    Open(EntityRef),
+    New(Kind),
+    Save,
+    Revert,
+    Delete,
+    RestoreObject(EntityRef),
+
+    /// 离开未保存的编辑时，对话框给出的选择。
+    Leave(LeaveChoice),
+    Confirm(bool),
+
+    SelectProject(String),
+    CreateSample,
+    EditProject {
+        create: bool,
+    },
+    CloseProjectDialog,
+    SaveProject,
+    ArchiveProject,
+    UnarchiveProject(String),
+
+    EditRelation(Option<String>),
+    CloseRelation,
+    SaveRelation,
+    DeleteRelation(String),
+    RestoreRelation(String),
+    AcceptSuggestion(usize),
+
+    SaveTrait,
+    DeleteTrait(String),
+
+    Ask,
+    AskAbout(EntityRef),
+    ShowInGraph(EntityRef),
+    Simulate,
+    RetryJob(String),
+    CancelJob(String),
+    SelectJob(String),
+    JobsChanged,
+    SaveAnswer(String),
+
+    OpenSettings(SettingsPage),
+    SaveProvider(AiProviderKind),
+    ClearProviderKey(AiProviderKind),
+    TestProvider(AiProviderKind),
+    ProviderTested(AiProviderKind, Result<String, String>),
+    SelectTemplate(String),
+    NewTemplate,
+    CopyTemplate,
+    SaveTemplate,
+    DeleteTemplate,
+    ResetTemplates,
+    RebuildIndex,
+    Export,
+    ExportTo(PathBuf),
+    Import,
+    ImportFrom(PathBuf),
+    SetTheme(ThemePreference),
+
+    TogglePalette,
+    Palette(CommandPaletteEvent),
+    SemanticResults {
+        query: String,
+        results: Result<Vec<SearchResult>, String>,
+    },
+
+    CloseWindow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaveChoice {
+    Save,
+    Discard,
+    Stay,
+}
+
+impl Msg {
+    /// 会替换当前编辑内容的操作，有未保存修改时必须先问用户。
+    pub fn leaves_editor(&self) -> bool {
+        matches!(
+            self,
+            Self::ShowKind(_)
+                | Self::Open(_)
+                | Self::New(_)
+                | Self::SelectProject(_)
+                | Self::CreateSample
+                | Self::ArchiveProject
+                | Self::UnarchiveProject(_)
+                | Self::ImportFrom(_)
+                | Self::SaveAnswer(_)
+                | Self::CloseWindow
+        )
+    }
+
+    /// 执行后无法撤销的操作，需要二次确认。
+    pub fn confirmation(&self) -> Option<Confirmation> {
+        let (title, detail, action) = match self {
+            Self::DeleteTemplate => ("删除模板", "自定义模板删除后无法恢复。", "删除"),
+            Self::ResetTemplates => (
+                "恢复内置模板",
+                "内置模板会恢复为出厂内容，自定义模板不受影响。",
+                "恢复",
+            ),
+            Self::DeleteTrait(_) => ("删除成长记录", "这条特质变化会从角色成长中移除。", "删除"),
+            Self::ClearProviderKey(_) => (
+                "清除密钥",
+                "密钥会从系统凭据中删除，需要重新填写才能使用。",
+                "清除",
+            ),
+            _ => return None,
+        };
+        Some(Confirmation {
+            title,
+            detail,
+            action,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Confirmation {
+    pub title: &'static str,
+    pub detail: &'static str,
+    pub action: &'static str,
+}

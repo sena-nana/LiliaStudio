@@ -1,7 +1,10 @@
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
-use crate::domain::shared::{new_id, now};
+use crate::domain::{
+    relation::EntityRef,
+    shared::{decode_json, encode_json, new_id, now},
+};
 
 pub const JOB_STATUS_QUEUED: &str = "queued";
 pub const JOB_STATUS_RUNNING: &str = "running";
@@ -26,6 +29,79 @@ pub struct AiJob {
     pub retry_of_job_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// 序列化的 [`JobInput`]；0006 之前创建的任务为空串。
+    pub input_json: String,
+    pub references: Vec<JobReference>,
+}
+
+/// 任务结果引用的项目对象，编号顺序与提示词里的 `[n]` 一致。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct JobReference {
+    pub entity_type: String,
+    pub entity_id: String,
+    pub title: String,
+    pub snippet: String,
+    pub source: String,
+    pub score: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum JobInput {
+    AgentChat {
+        question: String,
+        #[serde(default)]
+        template_id: Option<String>,
+        #[serde(default)]
+        target: Option<EntityRef>,
+    },
+    Simulation {
+        scenario: String,
+        #[serde(default)]
+        constraints: String,
+    },
+    EmbeddingIndex,
+}
+
+impl JobInput {
+    pub fn job_type(&self) -> &'static str {
+        match self {
+            Self::AgentChat { .. } => "agentChat",
+            Self::Simulation { .. } => "simulation",
+            Self::EmbeddingIndex => "embeddingIndex",
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        match self {
+            Self::AgentChat { question, .. } => question.trim().to_string(),
+            Self::Simulation { scenario, .. } => scenario.trim().to_string(),
+            Self::EmbeddingIndex => "重建向量索引".into(),
+        }
+    }
+}
+
+impl AiJob {
+    /// 旧任务没有结构化输入，按提问处理，保证历史记录仍可重试。
+    pub fn input(&self) -> Result<JobInput, String> {
+        if self.input_json.is_empty() {
+            return Ok(JobInput::AgentChat {
+                question: self.input_summary.clone(),
+                template_id: None,
+                target: None,
+            });
+        }
+        serde_json::from_str(&self.input_json).map_err(|error| format!("任务输入无法解析：{error}"))
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(self.status.as_str(), JOB_STATUS_QUEUED | JOB_STATUS_RUNNING)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -45,6 +121,7 @@ pub struct AiJobDraft {
     pub provider_kind: String,
     pub job_type: String,
     pub input_summary: String,
+    pub input_json: String,
 }
 
 pub fn create_queued_job(connection: &Connection, draft: AiJobDraft) -> rusqlite::Result<AiJob> {
@@ -56,7 +133,7 @@ pub fn mark_job_running(connection: &Connection, job_id: &str) -> rusqlite::Resu
     let affected = connection.execute(
         "UPDATE ai_jobs
          SET status = ?2, started_at = COALESCE(started_at, ?3), updated_at = ?3
-         WHERE id = ?1",
+         WHERE id = ?1 AND status = 'queued'",
         params![job_id, JOB_STATUS_RUNNING, timestamp],
     )?;
     ensure_job_was_updated(affected)?;
@@ -73,7 +150,7 @@ pub fn complete_job_success(
     let affected = connection.execute(
         "UPDATE ai_jobs
          SET status = ?2, output_text = ?3, error_message = NULL, finished_at = ?4, updated_at = ?4
-         WHERE id = ?1",
+         WHERE id = ?1 AND status IN ('queued', 'running')",
         params![job_id, JOB_STATUS_SUCCEEDED, output_text, timestamp],
     )?;
     ensure_job_was_updated(affected)?;
@@ -91,7 +168,7 @@ pub fn fail_job(
     let affected = connection.execute(
         "UPDATE ai_jobs
          SET status = ?2, error_message = ?3, finished_at = ?4, updated_at = ?4
-         WHERE id = ?1",
+         WHERE id = ?1 AND status IN ('queued', 'running')",
         params![job_id, JOB_STATUS_FAILED, sanitized, timestamp],
     )?;
     ensure_job_was_updated(affected)?;
@@ -105,12 +182,36 @@ pub fn cancel_job(connection: &Connection, job_id: &str) -> rusqlite::Result<AiJ
         "UPDATE ai_jobs
          SET status = ?2, cancel_requested_at = COALESCE(cancel_requested_at, ?3),
              finished_at = COALESCE(finished_at, ?3), updated_at = ?3
-         WHERE id = ?1",
+         WHERE id = ?1 AND status IN ('queued', 'running')",
         params![job_id, JOB_STATUS_CANCELLED, timestamp],
     )?;
     ensure_job_was_updated(affected)?;
     append_job_log(connection, job_id, "info", "任务已取消")?;
     require_job(connection, job_id)
+}
+
+pub fn save_job_references(
+    connection: &Connection,
+    job_id: &str,
+    references: &[JobReference],
+) -> rusqlite::Result<()> {
+    connection.execute(
+        "UPDATE ai_jobs SET references_json = ?2 WHERE id = ?1",
+        params![job_id, encode_json(&references)?],
+    )?;
+    Ok(())
+}
+
+/// 执行器随进程退出，启动时遗留的排队 / 运行中任务不会再有人处理。
+pub fn fail_interrupted_jobs(connection: &Connection) -> rusqlite::Result<usize> {
+    let interrupted: Vec<_> = list_jobs(connection)?
+        .into_iter()
+        .filter(AiJob::is_active)
+        .collect();
+    for job in &interrupted {
+        fail_job(connection, &job.id, "应用退出时中断，可重试".into())?;
+    }
+    Ok(interrupted.len())
 }
 
 pub fn retry_job(connection: &Connection, job_id: &str) -> rusqlite::Result<AiJob> {
@@ -122,6 +223,7 @@ pub fn retry_job(connection: &Connection, job_id: &str) -> rusqlite::Result<AiJo
             provider_kind: original.provider_kind.clone(),
             job_type: original.job_type.clone(),
             input_summary: original.input_summary.clone(),
+            input_json: original.input_json.clone(),
         },
         JOB_STATUS_QUEUED,
         Some(original.id.clone()),
@@ -163,29 +265,11 @@ pub fn list_job_logs(connection: &Connection, job_id: &str) -> rusqlite::Result<
     logs
 }
 
-pub fn current_running_job(connection: &Connection) -> rusqlite::Result<Option<AiJob>> {
-    let mut statement = connection.prepare(
-        "SELECT id, project_id, provider_kind, job_type, status, input_summary, output_text,
-                error_message, started_at, finished_at, cancel_requested_at, retry_of_job_id,
-                created_at, updated_at
-         FROM ai_jobs
-         WHERE status = ?1
-         ORDER BY started_at DESC, updated_at DESC
-         LIMIT 1",
-    )?;
-    let mut rows = statement.query(params![JOB_STATUS_RUNNING])?;
-    if let Some(row) = rows.next()? {
-        Ok(Some(map_job(row)?))
-    } else {
-        Ok(None)
-    }
-}
-
 pub fn list_jobs(connection: &Connection) -> rusqlite::Result<Vec<AiJob>> {
     let mut statement = connection.prepare(
         "SELECT id, project_id, provider_kind, job_type, status, input_summary, output_text,
                 error_message, started_at, finished_at, cancel_requested_at, retry_of_job_id,
-                created_at, updated_at
+                created_at, updated_at, input_json, references_json
          FROM ai_jobs
          ORDER BY updated_at DESC",
     )?;
@@ -204,8 +288,9 @@ fn create_job_record(
     connection.execute(
         "INSERT INTO ai_jobs
          (id, project_id, provider_kind, job_type, status, input_summary, output_text, error_message,
-          started_at, finished_at, cancel_requested_at, retry_of_job_id, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', NULL, NULL, NULL, NULL, ?7, ?8, ?8)",
+          started_at, finished_at, cancel_requested_at, retry_of_job_id, created_at, updated_at,
+          input_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', NULL, NULL, NULL, NULL, ?7, ?8, ?8, ?9)",
         params![
             id,
             draft.project_id,
@@ -214,7 +299,8 @@ fn create_job_record(
             status,
             draft.input_summary,
             retry_of_job_id,
-            timestamp
+            timestamp,
+            draft.input_json
         ],
     )?;
     append_job_log(connection, &id, "info", "任务已排队")?;
@@ -229,7 +315,7 @@ fn ensure_job_was_updated(affected: usize) -> rusqlite::Result<()> {
     }
 }
 
-fn require_job(connection: &Connection, id: &str) -> rusqlite::Result<AiJob> {
+pub fn require_job(connection: &Connection, id: &str) -> rusqlite::Result<AiJob> {
     get_job(connection, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
 }
 
@@ -241,7 +327,7 @@ fn get_job(connection: &Connection, id: &str) -> rusqlite::Result<Option<AiJob>>
     let mut statement = connection.prepare(
         "SELECT id, project_id, provider_kind, job_type, status, input_summary, output_text,
                 error_message, started_at, finished_at, cancel_requested_at, retry_of_job_id,
-                created_at, updated_at
+                created_at, updated_at, input_json, references_json
          FROM ai_jobs WHERE id = ?1",
     )?;
     let mut rows = statement.query(params![id])?;
@@ -281,6 +367,8 @@ fn map_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<AiJob> {
         retry_of_job_id: row.get(11)?,
         created_at: row.get(12)?,
         updated_at: row.get(13)?,
+        input_json: row.get(14)?,
+        references: decode_json(row.get(15)?, 15)?,
     })
 }
 

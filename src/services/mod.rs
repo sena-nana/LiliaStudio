@@ -1,3 +1,5 @@
+pub mod assistant;
+pub mod audit;
 pub mod character_growth;
 pub mod import_export;
 pub mod jobs;
@@ -5,5 +7,5 @@ pub mod library;
 pub mod prompts;
 pub mod rag;
 pub mod relation_workspace;
+pub mod sample;
 pub mod search;
-pub mod simulation;

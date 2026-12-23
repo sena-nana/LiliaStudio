@@ -4,6 +4,7 @@ use thiserror::Error;
 use crate::ai::process_runner::{ProcessRunError, ProcessRunErrorCode, ProcessRunOutput};
 
 pub const DEFAULT_CLI_OUTPUT_FORMAT: &str = "text";
+const PROMPT_PLACEHOLDER: &str = "{prompt}";
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CliTemplateError {
@@ -17,6 +18,7 @@ pub enum CliTemplateError {
 pub struct CliInvocation {
     pub program: String,
     pub args: Vec<String>,
+    pub stdin: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -124,14 +126,30 @@ pub fn render_command_template(
     prompt: &str,
     max_turns: u32,
     output_format: &str,
-) -> Result<String, CliTemplateError> {
-    Ok(template
-        .replace("{workspace}", workspace)
-        .replace("{prompt}", prompt)
-        .replace("{max_turns}", &max_turns.to_string())
-        .replace("{output_format}", output_format))
+) -> String {
+    let mut rendered = String::with_capacity(template.len() + prompt.len());
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        rendered.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let max_turns = max_turns.to_string();
+        let (placeholder, value) = [
+            ("{workspace}", workspace),
+            (PROMPT_PLACEHOLDER, prompt),
+            ("{max_turns}", max_turns.as_str()),
+            ("{output_format}", output_format),
+        ]
+        .into_iter()
+        .find(|(placeholder, _)| rest.starts_with(placeholder))
+        .unwrap_or(("{", "{"));
+        rendered.push_str(value);
+        rest = &rest[placeholder.len()..];
+    }
+    rendered.push_str(rest);
+    rendered
 }
 
+/// 先切分模板再逐个参数替换占位符，提示词里的引号和换行不会改变参数边界。
 pub fn build_cli_invocation(
     template: &str,
     workspace: &str,
@@ -139,15 +157,14 @@ pub fn build_cli_invocation(
     max_turns: u32,
     output_format: &str,
 ) -> Result<CliInvocation, CliTemplateError> {
-    let command = render_command_template(template, workspace, prompt, max_turns, output_format)?;
-    let mut parts = split_command_line(&command)?;
-    if parts.is_empty() {
-        return Err(CliTemplateError::EmptyCommand);
-    }
-    let program = parts.remove(0);
+    let mut parts = split_command_line(template)?
+        .into_iter()
+        .map(|part| render_command_template(&part, workspace, prompt, max_turns, output_format));
+    let program = parts.next().ok_or(CliTemplateError::EmptyCommand)?;
     Ok(CliInvocation {
         program,
-        args: parts,
+        args: parts.collect(),
+        stdin: (!template.contains(PROMPT_PLACEHOLDER)).then(|| prompt.to_string()),
     })
 }
 
@@ -155,19 +172,24 @@ pub fn split_command_line(command: &str) -> Result<Vec<String>, CliTemplateError
     let mut parts = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
+    let mut quoted = false;
     let mut chars = command.chars().peekable();
 
     while let Some(ch) = chars.next() {
         match ch {
-            '"' => in_quotes = !in_quotes,
+            '"' => {
+                in_quotes = !in_quotes;
+                quoted = true;
+            }
             '\\' if chars.peek() == Some(&'"') => {
                 current.push('"');
                 chars.next();
             }
             ch if ch.is_whitespace() && !in_quotes => {
-                if !current.is_empty() {
+                if quoted || !current.is_empty() {
                     parts.push(std::mem::take(&mut current));
                 }
+                quoted = false;
             }
             _ => current.push(ch),
         }
@@ -176,7 +198,7 @@ pub fn split_command_line(command: &str) -> Result<Vec<String>, CliTemplateError
     if in_quotes {
         return Err(CliTemplateError::UnterminatedQuote);
     }
-    if !current.is_empty() {
+    if quoted || !current.is_empty() {
         parts.push(current);
     }
     Ok(parts)

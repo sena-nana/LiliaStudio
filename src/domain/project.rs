@@ -62,6 +62,14 @@ impl<'a> ProjectRepository<'a> {
         Ok(())
     }
 
+    pub fn unarchive(&self, id: &str) -> rusqlite::Result<()> {
+        self.connection.execute(
+            "UPDATE projects SET archived_at = NULL, updated_at = ?2 WHERE id = ?1",
+            params![id, now()],
+        )?;
+        Ok(())
+    }
+
     pub fn get(&self, id: &str) -> rusqlite::Result<Option<Project>> {
         self.connection
             .query_row(
@@ -75,6 +83,10 @@ impl<'a> ProjectRepository<'a> {
 
     pub fn list_active(&self) -> rusqlite::Result<Vec<Project>> {
         self.list_with_clause("WHERE archived_at IS NULL")
+    }
+
+    pub fn list_archived(&self) -> rusqlite::Result<Vec<Project>> {
+        self.list_with_clause("WHERE archived_at IS NOT NULL")
     }
 
     pub fn list_all(&self) -> rusqlite::Result<Vec<Project>> {

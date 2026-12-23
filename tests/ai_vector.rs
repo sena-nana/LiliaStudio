@@ -1,6 +1,6 @@
 use ameya_core::{
     ai::{
-        cli_provider::{build_cli_invocation, render_command_template, split_command_line},
+        cli_provider::build_cli_invocation,
         openai_compatible::{
             chat_url, embeddings_url, parse_chat_content, parse_embeddings, ChatMessage,
             OpenAiCompatibleClient, OpenAiRequest, OpenAiResponse, OpenAiTransport,
@@ -44,20 +44,31 @@ impl OpenAiTransport for FakeTransport {
 
 #[test]
 fn renders_cli_command_template_without_losing_quoted_prompt() {
-    let rendered = render_command_template(
+    let prompt = "请审计 \"艾琳\" 的行为\n--{workspace}";
+    let invocation = build_cli_invocation(
         r#"codex exec --cd "{workspace}" "{prompt}""#,
-        "D:/PROJECT/workspace/ameya",
-        "请审计角色行为",
+        "D:/PROJECT/my workspace",
+        prompt,
         3,
         "json",
     )
     .unwrap();
-    let parts = split_command_line(&rendered).unwrap();
 
-    assert_eq!(parts[0], "codex");
-    assert_eq!(parts[1], "exec");
-    assert!(parts.contains(&"D:/PROJECT/workspace/ameya".to_string()));
-    assert!(parts.contains(&"请审计角色行为".to_string()));
+    assert_eq!(invocation.program, "codex");
+    assert_eq!(
+        invocation.args,
+        vec!["exec", "--cd", "D:/PROJECT/my workspace", prompt]
+    );
+    assert_eq!(invocation.stdin, None);
+}
+
+#[test]
+fn cli_template_without_prompt_placeholder_sends_prompt_through_stdin() {
+    let invocation =
+        build_cli_invocation(r#"claude -p --tools """#, "/tmp", "长提示词", 1, "json").unwrap();
+
+    assert_eq!(invocation.args, vec!["-p", "--tools", ""]);
+    assert_eq!(invocation.stdin.as_deref(), Some("长提示词"));
 }
 
 #[test]
@@ -113,6 +124,7 @@ fn process_runner_captures_stdout_stderr_and_exit_code() {
         program: current_test_binary(),
         args: vec!["process_runner_child_probe".into(), "--nocapture".into()],
         working_dir: None,
+        stdin: None,
         timeout: Duration::from_secs(5),
     };
 
@@ -129,6 +141,7 @@ fn process_runner_returns_structured_timeout_error() {
         program: current_test_binary(),
         args: vec!["process_runner_child_sleep".into()],
         working_dir: None,
+        stdin: None,
         timeout: Duration::from_millis(50),
     };
 
@@ -145,6 +158,7 @@ fn process_runner_can_cancel_running_child_process() {
         program: current_test_binary(),
         args: vec!["process_runner_child_sleep".into()],
         working_dir: None,
+        stdin: None,
         timeout: Duration::from_secs(5),
     };
 
