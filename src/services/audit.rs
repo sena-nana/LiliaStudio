@@ -40,6 +40,7 @@ pub fn audit_snapshot(snapshot: &LibraryProjectSnapshot) -> Vec<AuditIssue> {
     let mut issues = Vec::new();
     axiom_conflicts(snapshot, &titles, &mut issues);
     dangling_links(snapshot, &titles, &mut issues);
+    dangling_mentions(snapshot, &titles, &mut issues);
     incomplete_objects(snapshot, &mut issues);
     isolated_objects(snapshot, &titles, &mut issues);
     issues.sort_by_key(|issue| issue.severity);
@@ -174,6 +175,31 @@ fn dangling_links(
     }
 }
 
+fn dangling_mentions(
+    snapshot: &LibraryProjectSnapshot,
+    titles: &Titles,
+    issues: &mut Vec<AuditIssue>,
+) {
+    let title_of =
+        |entity: &EntityRef| titles.get(&(entity.entity_type.clone(), entity.entity_id.clone()));
+    for reference in &snapshot.references {
+        if let (Some(source), None) = (title_of(&reference.source), title_of(&reference.target)) {
+            let EntityRef {
+                entity_type,
+                entity_id,
+            } = &reference.source;
+            issues.push(AuditIssue {
+                key: format!("mention:{entity_id}:{}", reference.target.entity_id),
+                severity: AuditSeverity::Warning,
+                title: "正文引用了已删除的对象".into(),
+                detail: format!("「{source}」的正文仍在引用它"),
+                targets: vec![target(entity_type, entity_id, source)],
+                suggestions: vec!["编辑正文移除引用，或从回收站恢复对象。".into()],
+            });
+        }
+    }
+}
+
 fn incomplete_objects(snapshot: &LibraryProjectSnapshot, issues: &mut Vec<AuditIssue>) {
     let blank = |values: &[&str]| values.iter().all(|value| value.trim().is_empty());
     let mut hint = |entity_type: &str, id: &str, title: &str, missing: &str| {
@@ -219,6 +245,13 @@ fn isolated_objects(
             if titles.contains_key(&(other.entity_type.clone(), other.entity_id.clone())) {
                 linked.insert((end.entity_type.clone(), end.entity_id.clone()));
             }
+        }
+    }
+    for reference in &snapshot.references {
+        let ends = [&reference.source, &reference.target]
+            .map(|end| (end.entity_type.clone(), end.entity_id.clone()));
+        if ends.iter().all(|end| titles.contains_key(end)) {
+            linked.extend(ends);
         }
     }
     for participant in &snapshot.participants {

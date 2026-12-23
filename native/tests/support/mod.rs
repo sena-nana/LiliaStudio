@@ -234,6 +234,20 @@ impl Bench {
         self.settle();
     }
 
+    #[track_caller]
+    pub fn focus(&mut self, label: &str) {
+        let bounds = self
+            .nodes()
+            .into_iter()
+            .find(|node| node.label.as_deref() == Some(label) && node.role.starts_with("text-"))
+            .unwrap_or_else(|| panic!("没有名为「{label}」的输入框"))
+            .bounds;
+        self.host
+            .click(WINDOW, (bounds.x + 40.0, bounds.y + 20.0))
+            .unwrap();
+        self.settle();
+    }
+
     pub fn press(&mut self, key: &str, ctrl: bool) {
         let modifiers = InputModifiers {
             control: ctrl,

@@ -224,7 +224,7 @@ fn make_snippet(text: &str, query: &str) -> String {
     }
 }
 
-fn load_entity_title(
+pub(super) fn load_entity_title(
     connection: &Connection,
     entity_type: &str,
     entity_id: &str,

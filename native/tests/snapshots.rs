@@ -32,6 +32,14 @@ fn library(theme: ThemePreference, tag: &str) {
     bench.click("关系");
     shot(&mut bench, tag, "suggestions");
     bench.click("关闭面板");
+    bench.focus("正文");
+    bench.press("End", true);
+    bench.type_text("由@");
+    bench.press("Shift", false);
+    shot(&mut bench, tag, "mention-menu");
+    bench.press("Enter", false);
+    shot(&mut bench, tag, "mention");
+    bench.click("撤销修改");
     bench.click("北方城墙");
     bench.fill("标题", "北方长城");
     shot(&mut bench, tag, "entry");

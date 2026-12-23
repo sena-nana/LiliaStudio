@@ -10,12 +10,12 @@ use crate::domain::{
         CharacterTraitDeltaRecord, CharacterTraitDeltaRecordDraft, CharacterTraitDeltaRepository,
     },
     entry::{Entry, EntryDraft, EntryRepository},
-    entry_rich_text::normalize_entry_rich_text,
+    entry_rich_text::{normalize_entry_rich_text, rewrite_mentions},
     event::{Event, EventDraft, EventParticipant, EventParticipantDraft, EventRepository},
     project::{Project, ProjectDraft, ProjectRepository},
     relation::{EntityRef, Relation, RelationDraft, RelationRepository},
 };
-use crate::services::character_growth::list_growth_workspace;
+use crate::services::{character_growth::list_growth_workspace, references::sync_mentions};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -219,6 +219,26 @@ pub fn import_project(
             tags: axiom.tags,
         })?;
         id_map.insert(entity_key("axiom", &old_id), created.id);
+    }
+
+    let imported: Vec<_> = id_map
+        .iter()
+        .filter(|(key, _)| key.starts_with("entry:"))
+        .map(|(_, id)| id.clone())
+        .collect();
+    for id in imported {
+        let Some(entry) = entries.get(&id)? else {
+            continue;
+        };
+        // 归档里没有的对象不能再引用，保留名称作为普通文字。
+        let remap = |document: &str| {
+            rewrite_mentions(document, |target, label| {
+                remap_entity_ref(target.clone(), &id_map).map(|target| (target, label.into()))
+            })
+            .unwrap_or_else(|| document.into())
+        };
+        entries.set_documents(&id, &remap(&entry.summary), &remap(&entry.body))?;
+        sync_mentions(connection, &EntityRef::entry(id))?;
     }
 
     let relations = RelationRepository::new(connection);

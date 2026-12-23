@@ -8,11 +8,12 @@ use crate::{
         character::{CharacterDraft, CharacterRepository},
         character_trait_delta::CharacterTraitDeltaRecordDraft,
         entry::{EntryDraft, EntryRepository},
+        entry_rich_text::{entry_rich_text_to_plain_text, mention_node},
         event::{EventDraft, EventParticipantDraft, EventRepository},
         project::{Project, ProjectDraft, ProjectRepository},
         relation::{EntityRef, RelationDraft, RelationRepository},
     },
-    services::character_growth::create_trait_delta_record,
+    services::{character_growth::create_trait_delta_record, references::sync_mentions},
 };
 
 pub fn create_sample_project(connection: &Connection) -> rusqlite::Result<Project> {
@@ -145,6 +146,9 @@ pub fn create_sample_project(connection: &Connection) -> rusqlite::Result<Projec
             },
         )?;
     }
+    sample.mention(&metal, &wall, "北方城墙")?;
+    sample.mention(&wall, &metal, "月光金属")?;
+
     Ok(project)
 }
 
@@ -181,6 +185,27 @@ fn entity(entity_type: &str, entity_id: String) -> EntityRef {
 }
 
 impl Sample<'_> {
+    /// 把正文里第一次出现的名称换成引用。
+    fn mention(&self, source: &EntityRef, target: &EntityRef, name: &str) -> rusqlite::Result<()> {
+        let entries = EntryRepository::new(self.connection);
+        let entry = entries
+            .get(&source.entity_id)?
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let text = entry_rich_text_to_plain_text(&entry.body);
+        if let Some((before, after)) = text.split_once(name) {
+            let body = serde_json::json!({ "type": "doc", "content": [{
+                "type": "paragraph",
+                "content": [
+                    { "type": "text", "text": before },
+                    mention_node(target, name),
+                    { "type": "text", "text": after }
+                ]
+            }]});
+            entries.set_documents(&entry.id, &entry.summary, &body.to_string())?;
+        }
+        sync_mentions(self.connection, source)
+    }
+
     fn entry(
         &self,
         entry_type: &str,

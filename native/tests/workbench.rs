@@ -2,8 +2,11 @@
 
 mod support;
 
-use ameya_core::studio::ThemePreference;
-use nana_ui::platform::{WindowEvent, WindowId};
+use ameya_core::{domain::entry_rich_text::entry_rich_text_to_plain_text, studio::ThemePreference};
+use nana_ui::{
+    platform::{WindowEvent, WindowId},
+    runtime::view::StorePath,
+};
 use nana_ui_devtools::headless::HeadlessFileDialog;
 use support::Bench;
 
@@ -294,4 +297,94 @@ fn archived_project_returns_with_undo() {
     bench.assert_sees("从一个项目开始");
     bench.click("撤销");
     assert_eq!(bench.library().characters.len(), 3);
+}
+
+#[test]
+fn typing_at_inserts_a_mention_that_follows_renames() {
+    let mut bench = Bench::sample();
+    bench.click("银港商会");
+    let before = bench.stored().references.len();
+    bench.focus("正文");
+    bench.press("End", true);
+    bench.type_text("常与@");
+    bench.press("Shift", false);
+    let nodes = bench.nodes();
+    let bounds = |name: &str| {
+        nodes
+            .iter()
+            .filter(|node| {
+                node.label
+                    .as_deref()
+                    .is_some_and(|label| label.starts_with(name))
+            })
+            .map(|node| &node.bounds)
+            .max_by(|a, b| a.x.total_cmp(&b.x))
+            .unwrap()
+    };
+    let (row, save) = (bounds("艾琳"), bounds("保存"));
+    assert!(row.x > 300.0, "菜单没有艾琳：{row:?}");
+    assert!(
+        row.y + row.height <= save.y,
+        "菜单被保存栏挡住：{row:?} {save:?}"
+    );
+    bench.type_text("艾");
+    bench.press("Enter", false);
+    bench.type_text("交涉。");
+    assert!(bench.ui().dirty());
+    bench.press("s", true);
+    assert!(!bench.ui().dirty());
+
+    let stored = bench.stored();
+    assert_eq!(stored.references.len(), before + 1);
+    let text = |bench: &Bench| {
+        let stored = bench.stored();
+        let guild = stored.entries.iter().find(|item| item.title == "银港商会");
+        entry_rich_text_to_plain_text(&guild.unwrap().body)
+    };
+    assert!(text(&bench).ends_with("常与艾琳交涉。"), "{}", text(&bench));
+
+    bench.click("角色");
+    bench.click("艾琳");
+    bench.assert_sees("被引用 1");
+    bench.fill("姓名", "艾琳娜");
+    bench.click("保存");
+    assert!(text(&bench).ends_with("常与艾琳娜交涉。"));
+}
+
+#[test]
+fn clicking_a_candidate_inserts_it_and_keeps_typing_in_the_body() {
+    let mut bench = Bench::sample();
+    bench.click("月光金属");
+    assert!(!bench.ui().dirty());
+    bench.focus("正文");
+    bench.press("End", true);
+    bench.type_text("@罗");
+    // type_text 不含松开按键，真实键盘有，菜单靠它滚进视野。
+    bench.press("Shift", false);
+    let label = bench
+        .nodes()
+        .into_iter()
+        .filter_map(|node| node.label)
+        .find(|label| label.starts_with("罗恩") && label.contains("角色"))
+        .unwrap();
+    bench.click(&label);
+    bench.type_text("知情。");
+    let body = bench.ui().forms.get_untracked().entry.body;
+    assert_eq!(body.objects().len(), 2);
+    assert!(body.text().ends_with("知情。"), "{}", body.text());
+}
+
+#[test]
+fn escape_closes_the_mention_menu_and_keeps_the_text() {
+    let mut bench = Bench::sample();
+    bench.click("银港商会");
+    bench.focus("正文");
+    bench.press("End", true);
+    bench.type_text("@艾");
+    assert!(bench.ui().mention.get_untracked().is_some());
+    bench.press("Escape", false);
+    bench.press("Enter", false);
+    let body = bench.ui().forms.get_untracked().entry.body;
+    assert!(body.objects().is_empty());
+    assert!(body.text().ends_with("@艾\n"), "{}", body.text());
 }

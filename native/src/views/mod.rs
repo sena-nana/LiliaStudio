@@ -6,6 +6,7 @@ mod dialogs;
 mod graph;
 mod growth;
 mod library;
+pub mod mentions;
 mod panel;
 mod relations;
 mod settings;
@@ -252,7 +253,7 @@ fn body(value: impl IntoProp<String>) -> El<Text> {
 // ---- 版式 ----
 
 /// 滚动的居中内容列，所有以阅读和填写为主的页面共用。
-fn page_column(content: impl IntoView) -> impl IntoView {
+fn page_column(content: impl IntoView) -> El<ScrollView, impl IntoView> {
     scroll(
         column()
             .css(css! { width: 100%; align-items: center; padding: theme(space-page); })
@@ -398,7 +399,7 @@ fn buttons() -> El<Stack> {
     )
 }
 
-fn scroll(content: impl IntoView) -> impl IntoView {
+fn scroll(content: impl IntoView) -> El<ScrollView, impl IntoView> {
     widget(ScrollView::new(ScrollAxes::Vertical))
         .css(css! { flex-grow: 1; min-height: 0; width: 100%; })
         .children(content)

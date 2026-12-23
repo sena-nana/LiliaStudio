@@ -24,6 +24,9 @@ pub enum Msg {
     Delete,
     RestoreObject(EntityRef),
 
+    /// 用这个对象替换正文里正在输入的 `@名称`。
+    InsertMention(EntityRef),
+
     /// 离开未保存的编辑时，对话框给出的选择。
     Leave(LeaveChoice),
     Confirm(bool),

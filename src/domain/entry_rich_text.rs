@@ -1,5 +1,7 @@
 use serde_json::Value;
 
+use super::relation::EntityRef;
+
 pub fn normalize_entry_rich_text(value: &str) -> String {
     if value.is_empty() {
         return empty_entry_document();
@@ -38,6 +40,70 @@ pub fn entry_searchable_text(title: &str, summary: &str, body: &str, tags: &[Str
         entry_rich_text_to_plain_text(body),
         tags.join(" ")
     )
+}
+
+pub fn mention_node(target: &EntityRef, label: &str) -> Value {
+    serde_json::json!({
+        "type": "mention",
+        "attrs": {
+            "id": format!("{}:{}", target.entity_type, target.entity_id),
+            "label": label
+        }
+    })
+}
+
+pub fn mention_target(node: &Value) -> Option<EntityRef> {
+    if node.get("type").and_then(Value::as_str) != Some("mention") {
+        return None;
+    }
+    let (entity_type, entity_id) = node.pointer("/attrs/id")?.as_str()?.split_once(':')?;
+    Some(EntityRef {
+        entity_type: entity_type.into(),
+        entity_id: entity_id.into(),
+    })
+}
+
+pub fn mention_label(node: &Value) -> &str {
+    node.pointer("/attrs/label")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+/// 逐个处理正文里的引用：返回新的目标和名称，或返回 `None` 把它变成普通文字。
+/// 文档没有变化时返回 `None`。
+pub fn rewrite_mentions(
+    document: &str,
+    mut rewrite: impl FnMut(&EntityRef, &str) -> Option<(EntityRef, String)>,
+) -> Option<String> {
+    let mut parsed = serde_json::from_str::<Value>(document).ok()?;
+    if !is_doc(&parsed) {
+        return None;
+    }
+    visit_mentions(&mut parsed, &mut rewrite).then(|| parsed.to_string())
+}
+
+fn visit_mentions(
+    node: &mut Value,
+    rewrite: &mut impl FnMut(&EntityRef, &str) -> Option<(EntityRef, String)>,
+) -> bool {
+    if let Some(target) = mention_target(node) {
+        let label = mention_label(node).to_string();
+        let replacement = match rewrite(&target, &label) {
+            Some((next, title)) if next == target && title == label => return false,
+            Some((next, title)) => mention_node(&next, &title),
+            None => serde_json::json!({ "type": "text", "text": label }),
+        };
+        *node = replacement;
+        return true;
+    }
+    let Some(children) = node.get_mut("content").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for child in children {
+        changed |= visit_mentions(child, rewrite);
+    }
+    changed
 }
 
 fn empty_entry_document() -> String {
@@ -107,6 +173,7 @@ fn collect_inline_text(children: &[Value]) -> String {
                 }
             }
             Some("hardBreak") => text.push('\n'),
+            Some("mention") => text.push_str(mention_label(child)),
             _ => {
                 if let Some(nested) = child.get("content").and_then(Value::as_array) {
                     text.push_str(&collect_inline_text(nested));

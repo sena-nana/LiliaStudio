@@ -24,6 +24,7 @@ use ameya_core::{
     studio::{Preferences, Studio, ThemePreference},
 };
 use nana_ui::{
+    code_editor::{RichEditCommand, RichTextEditor},
     core::TITLE_BAR_HEIGHT,
     notices::{Notice, NoticeCenter, NoticeHost, NoticePlacement, NoticeSource},
     platform::{host::WindowCommand, SystemAppearance, WindowEvent, WindowId},
@@ -49,6 +50,7 @@ use crate::{
     },
     message::{Confirmation, LeaveChoice, Msg},
     palette,
+    rich_convert::{mention_object, tint_mentions},
     runner::JobRunner,
     ui::{
         objects, parse_entity, title_of, Area, AssistantTab, Editor, Kind, Panel, ProviderCheck,
@@ -349,6 +351,58 @@ impl<S: StudioSource> AmeyaApp<S> {
                     .map(|saved| saved.id)
             }
         })
+    }
+
+    /// 菜单在下一次布局后才有位置，所以由打开它之后的下一个按键事件（通常是松开按键）滚动。
+    /// 鼠标事件不触发，否则按下时页面移动会点错行。
+    fn reveal_mention_menu(&self, cx: &mut AppContext) -> Result<(), FrameworkError> {
+        let (true, Some(page), Some(menu)) = (
+            self.ui.mention_unseen.get_untracked(),
+            self.ui.object_page.get_untracked(),
+            self.ui.mention_menu.get_untracked(),
+        ) else {
+            return Ok(());
+        };
+        if cx
+            .world()
+            .layout_box(menu)
+            .is_some_and(|area| area.height > 0.0)
+        {
+            self.ui.mention_unseen.set(false);
+            cx.scroll_into_view(Entity::from_stable_id(page), menu, 0.0)?;
+        }
+        Ok(())
+    }
+
+    fn insert_mention(&self, target: &EntityRef, cx: &mut AppContext) -> Result<(), String> {
+        let failed = |error: FrameworkError| format!("插入引用失败：{error}");
+        let title = self.ui.library.with(|library| title_of(library, target));
+        let (Some(id), Some(mention), Some(title)) = (
+            self.ui.body_editor.get_untracked(),
+            self.ui.mention.get_untracked(),
+            title,
+        ) else {
+            return Ok(());
+        };
+        let editor = Entity::<RichTextEditor>::from_stable_id(id);
+        let mut document = RichText::builder();
+        document.object(mention_object(target, &title));
+        let tinted = tint_mentions(&document.build(), views::mentions::ink(&self.theme()));
+        let Some((_, object)) = tinted.objects().first().cloned() else {
+            return Ok(());
+        };
+        self.ui.mention.set(None);
+        RichTextEditor::edit(
+            cx,
+            editor,
+            RichEditCommand::Select(mention.start..mention.end),
+        )
+        .map_err(failed)?;
+        RichTextEditor::edit(cx, editor, RichEditCommand::InsertObject(object)).map_err(failed)?;
+        if let Some(document) = cx.world().document_of(id) {
+            cx.focus_node(document, id).map_err(failed)?;
+        }
+        Ok(())
     }
 
     fn delete(&mut self) -> Result<(), String> {
@@ -883,6 +937,7 @@ impl<S: StudioSource> AmeyaApp<S> {
                 self.show(kind);
                 self.edit(Some(Selection::New(kind)));
             }
+            Msg::InsertMention(target) => self.insert_mention(&target, cx)?,
             Msg::Save => {
                 let new = self
                     .ui
@@ -1405,6 +1460,25 @@ impl<S: StudioSource> ApplicationState for AmeyaApp<S> {
         };
         let document = window.document.document();
         let cx = window.document.context_mut();
+        if matches!(input.event.payload, InputPayload::Key(_)) {
+            self.reveal_mention_menu(cx)?;
+        }
+        if self.ui.mention_chosen.get_untracked() {
+            self.ui.mention_chosen.set(false);
+            let selected = self
+                .ui
+                .mention
+                .with_untracked(|mention| mention.as_ref().map_or(0, |item| item.selected));
+            let chosen = views::mentions::candidates(self.ui)
+                .into_iter()
+                .nth(selected);
+            if let Some((target, ..)) = chosen {
+                if let Err(error) = self.insert_mention(&target, cx) {
+                    self.notify(error, ToastTone::Danger);
+                }
+            }
+            return Ok(RuntimeProgramUpdate::redraw(id));
+        }
         let keys = cx.document_key_context(document, KeyContext::new(["ameya"]));
         let matched = match &input.event.payload {
             // 打开的命令面板会拦下全部按键，这里让同一快捷键仍能关掉它。

@@ -6,6 +6,7 @@ pub mod jobs;
 pub mod library;
 pub mod prompts;
 pub mod rag;
+pub mod references;
 pub mod relation_workspace;
 pub mod sample;
 pub mod search;

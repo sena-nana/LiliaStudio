@@ -18,12 +18,13 @@ use ameya_core::{
 use nana_ui::{
     icons_tabler as tabler,
     runtime::{
-        view::{signal, store, Signal, Store, StorePath},
+        view::{signal, store, NodeRef, Signal, Store, StorePath},
         Icon, StatusTone,
     },
     GraphViewport,
 };
 
+use crate::views::mentions::Mention;
 use crate::{
     forms::{
         AxiomForm, CharacterForm, EntryForm, EventForm, Forms, ProjectForm, ProvidersForm,
@@ -253,6 +254,15 @@ pub struct Ui {
     pub saved: Signal<Forms>,
     pub form_error: Signal<Option<String>>,
 
+    pub body_editor: NodeRef,
+    /// 对象页的滚动区和 `@` 菜单，菜单打开后要滚进视野。
+    pub object_page: NodeRef,
+    pub mention_menu: NodeRef,
+    pub mention_unseen: Signal<bool>,
+    pub mention: Signal<Option<Mention>>,
+    /// 键盘在 `@` 菜单里确认了当前行，由 `app.rs` 插入后清除。
+    pub mention_chosen: Signal<bool>,
+
     pub relation: Store<RelationForm>,
     pub relation_open: Signal<bool>,
     pub suggestions: Signal<Vec<RelationSuggestion>>,
@@ -317,6 +327,12 @@ impl Ui {
             forms: store(blank.clone()),
             saved: signal(blank),
             form_error: signal(None),
+            body_editor: signal(None),
+            object_page: signal(None),
+            mention_menu: signal(None),
+            mention_unseen: signal(false),
+            mention: signal(None),
+            mention_chosen: signal(false),
             relation: store(RelationForm::blank()),
             relation_open: signal(false),
             suggestions: signal(Vec::new()),

@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use ameya_core::domain::relation::EntityRef;
 use nana_ui::{
-    code_editor::{RichTextEditor, RichTextEditorEvent},
     css,
     runtime::{
         view::{
@@ -12,16 +11,15 @@ use nana_ui::{
             row, select, settings_row, text_input, when, widget, AnyView, IntoView,
             NumberInputElExt, SettingsRowElExt, StorePath, Writable,
         },
-        Activate, Card, Icons, LengthSpec, SearchDropdownEvent, SelectChanged, SelectOption,
+        Activate, Icons, LengthSpec, SearchDropdownEvent, SelectChanged, SelectOption,
         SemanticColorRole, TextChanged,
     },
-    theme::{RadiusTier, SpacingStep, TypeRole},
-    CardKind,
+    theme::{SpacingStep, TypeRole},
 };
 
 use super::{
-    captioned, dock, group, line_input, list_row, muted, object_picker, page_column, page_title,
-    passage, primary, property, quiet, raised, text_property, titlebar, typed, Msg,
+    captioned, dock, group, line_input, list_row, mentions, muted, object_picker, page_column,
+    page_title, passage, primary, property, quiet, raised, text_property, titlebar, typed, Msg,
 };
 use crate::{
     forms::{
@@ -131,7 +129,9 @@ fn object(ui: Ui, kind: Kind) -> impl IntoView {
         page_column((
             page_title(move || titlebar::object_title(ui, kind), ()),
             profile(ui, kind),
-        )),
+            mentions::references(ui),
+        ))
+        .node_ref(ui.object_page),
         save_bar(ui),
     ))
 }
@@ -181,7 +181,6 @@ fn profile(ui: Ui, kind: Kind) -> AnyView {
 
 fn entry(ui: Ui) -> AnyView {
     let form = ui.forms.entry();
-    let content = form.body();
     (
         group(
             "属性",
@@ -194,21 +193,7 @@ fn entry(ui: Ui) -> AnyView {
             ),
         ),
         passage("摘要", "一两句话说明它是什么", 2, form.summary()),
-        captioned(
-            "正文",
-            (),
-            widget(Card::new().kind(CardKind::Outlined).radius(RadiusTier::Md))
-                .children(
-                    widget(RichTextEditor::new(content.get_untracked()).style(super::filled())).on(
-                        move |event: &RichTextEditorEvent| {
-                            if let RichTextEditorEvent::Changed(value) = event {
-                                content.set(value.clone());
-                            }
-                        },
-                    ),
-                )
-                .css(css! { width: 100%; height: 360px; }),
-        ),
+        mentions::body(ui),
     )
         .into_any()
 }

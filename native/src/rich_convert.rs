@@ -1,458 +1,690 @@
-//! TipTap JSON ⇄ NanaUI RichText 双向转换器（纯函数，无状态依赖）。
+//! TipTap JSON ⇄ NanaUI RichText 双向转换器。
 //!
 //! 存量数据契约：合法内容是
 //! TipTap 文档 JSON `{"type":"doc","content":[...]}`；空串与非 doc JSON 按
-//! 纯文本包裹规则归一为段落（CRLF 归一、按 `\n` 分段）。RichText 侧 API 见
-//! `plans/audit/nanaui-api-reference.md` §4：spans 为字节区间，字符边界对齐
-//! 由框架保证，本模块只负责拆分文本段。
+//! 纯文本包裹规则归一为段落（CRLF 归一、按 `\n` 分段）。
+//!
+//! RichText 只有「文字 + 样式区间」，所以块结构写成看得见的行首记号，
+//! 保存时再认回来：列表是 `• ` 和 `1. `，下级缩进两格，引用是 `❝ `，
+//! 分隔线是 `———`；标题靠相对字号，代码靠等宽字体识别。
+//! 链接地址和 `@` 引用的目标在 RichText 里只有编号，由进程内的登记表对应。
 
 use std::collections::BTreeSet;
-use std::ops::Range;
+use std::sync::{Mutex, MutexGuard};
 
-use nana_ui::runtime::rich::{RichSpanStyle, RichText};
+use ameya_core::domain::{
+    entry_rich_text::{mention_label, mention_node, mention_target},
+    relation::EntityRef,
+};
+use nana_ui::core::RichLabelStyle;
+use nana_ui::runtime::rich::{
+    RichObject, RichSpanStyle, RichText, RichTextBuilder, OBJECT_REPLACEMENT,
+};
+use serde_json::{json, Value};
+
+use crate::ui::{entity_key, parse_entity};
 
 /// 与存量 `EMPTY_DOCUMENT` 常量一致。
 pub const EMPTY_DOCUMENT: &str = r#"{"type":"doc","content":[{"type":"paragraph"}]}"#;
 
+const BULLET: &str = "• ";
+const QUOTE: &str = "❝ ";
+const RULE: &str = "———";
+const INDENT: &str = "  ";
+const MONOSPACE: &str = "monospace";
+/// 代码块和行内代码都用等宽字体，靠字号区分。
+const CODE_BLOCK_EM: f32 = 0.95;
+const HEADING_EM: [f32; 6] = [2.0, 1.5, 1.25, 1.1, 1.0, 0.9];
+
 /// TipTap 文档 JSON → NanaUI RichText。非 JSON 或非 doc 结构的输入按
-/// `richTextContent.ts` 的纯文本包裹规则转换。
+/// 纯文本处理。
 pub fn tiptap_to_rich(value: &str) -> RichText {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return RichText::new("");
     }
-    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
+    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
         if let Some(blocks) = doc_blocks(&parsed) {
-            let mut chunks = Vec::new();
-            collect_blocks(blocks, &mut chunks);
-            return chunks_to_rich(chunks);
+            let mut writer = Writer::default();
+            writer.blocks(blocks, "", "");
+            return writer.builder.build();
         }
     }
-    plain_text_to_rich(value)
+    RichText::new(value.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
-/// NanaUI RichText → TipTap 文档 JSON 字符串（与存量数据格式兼容；
-/// marks 只还原 bold/italic/strike，分段按 `\n`）。
+/// NanaUI RichText → TipTap 文档 JSON 字符串（与存量数据格式兼容）。
 pub fn rich_to_tiptap(rich: &RichText) -> String {
-    let text = rich.text();
-    let runs: Vec<(Range<usize>, &RichSpanStyle)> = rich.spans().iter().collect();
-    let mut paragraphs = Vec::new();
-    let mut offset = 0usize;
-    for line in text.split('\n') {
-        let line_range = offset..offset + line.len();
-        offset = line_range.end + 1;
-        paragraphs.push(paragraph_json(line, &line_range, &runs));
+    let mut lines = Vec::new();
+    let mut offset = 0;
+    for line in rich.text().split('\n') {
+        lines.push(Line::new(line, offset));
+        offset += line.len() + 1;
     }
-    format!(
-        "{{\"type\":\"doc\",\"content\":[{}]}}",
-        paragraphs.join(",")
-    )
+    json!({ "type": "doc", "content": Reader { rich }.blocks(&lines) }).to_string()
+}
+
+// ---- @ 引用 ----
+
+/// 正文里的 `@` 引用。外观由编辑器按主题上色，这里只记目标和名称。
+pub fn mention_object(target: &EntityRef, label: &str) -> RichObject {
+    let id = intern(&entity_key(target)) as u64;
+    RichObject::label(id, label, mention_style([0.0, 0.0, 0.0, 1.0]))
+}
+
+fn mention_style(ink: [f32; 4]) -> RichLabelStyle {
+    RichLabelStyle {
+        fill: [0.0; 4],
+        text: ink,
+        scale: 1.0,
+        ..RichLabelStyle::default()
+    }
+}
+
+/// 给引用上色。表单里的正文统一用默认色，避免切换主题被当成修改。
+pub fn tint_mentions(rich: &RichText, ink: [f32; 4]) -> RichText {
+    let mut tinted = rich.clone();
+    for (offset, object) in rich.objects() {
+        if let Some(label) = object.tag_label() {
+            let object = RichObject::label(object.id, label.clone(), mention_style(ink));
+            tinted.set_object(*offset, object);
+        }
+    }
+    tinted
+}
+
+pub fn untint_mentions(rich: &RichText) -> RichText {
+    tint_mentions(rich, [0.0, 0.0, 0.0, 1.0])
+}
+
+static NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn names() -> MutexGuard<'static, Vec<String>> {
+    NAMES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn intern(name: &str) -> usize {
+    let mut names = names();
+    names
+        .iter()
+        .position(|item| item == name)
+        .unwrap_or_else(|| {
+            names.push(name.into());
+            names.len() - 1
+        })
+}
+
+fn interned(id: usize) -> Option<String> {
+    names().get(id).cloned()
 }
 
 // ---- tiptap → rich ----
 
-struct Chunk {
-    text: String,
-    style: Option<RichSpanStyle>,
+fn kind(node: &Value) -> &str {
+    node.get("type").and_then(Value::as_str).unwrap_or("")
 }
 
-fn plain_text_to_rich(value: &str) -> RichText {
-    let normalized = value.replace("\r\n", "\n").replace('\r', "\n");
-    RichText::new(normalized)
+fn children(node: &Value) -> &[Value] {
+    node.get("content")
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
 }
 
-static EMPTY_BLOCKS: Vec<serde_json::Value> = Vec::new();
-
-fn doc_blocks(value: &serde_json::Value) -> Option<&[serde_json::Value]> {
-    let object = value.as_object()?;
-    if object.get("type").and_then(|v| v.as_str()) != Some("doc") {
-        return None;
-    }
-    match object.get("content") {
-        None => Some(&EMPTY_BLOCKS),
-        Some(serde_json::Value::Array(items)) => Some(items),
-        _ => None,
-    }
+fn doc_blocks(value: &Value) -> Option<&[Value]> {
+    let content = value.get("content");
+    (kind(value) == "doc" && content.is_none_or(Value::is_array)).then(|| children(value))
 }
 
-/// heading level → 相对字号/字重。用 `size_em` 保持与继承字号无关。
+/// 相对字号与继承字号无关，保存时据此认回标题级别。
 fn heading_style(level: u64) -> RichSpanStyle {
-    let em = match level {
-        1 => 2.0,
-        2 => 1.5,
-        3 => 1.25,
-        4 => 1.1,
-        5 => 1.0,
-        _ => 0.9,
-    };
-    RichSpanStyle::new().size_em(em).weight(700)
+    let index = (level.clamp(1, 6) - 1) as usize;
+    RichSpanStyle::new().size_em(HEADING_EM[index]).weight(700)
 }
 
-fn apply_marks(mut style: RichSpanStyle, marks: &[serde_json::Value]) -> RichSpanStyle {
+fn apply_marks(mut style: RichSpanStyle, marks: &[Value]) -> RichSpanStyle {
     for mark in marks {
-        match mark.get("type").and_then(|v| v.as_str()) {
-            Some("bold") => style = style.bold(),
-            Some("italic") => style = style.italic(true),
-            Some("strike") => style = style.line_through(),
-            _ => {}
-        }
+        style = match kind(mark) {
+            "bold" => style.bold(),
+            "italic" => style.italic(true),
+            "strike" => style.line_through(),
+            "underline" => style.underline(),
+            "code" => style.family(MONOSPACE),
+            "link" => match u16::try_from(intern(&mark.to_string())) {
+                Ok(id) => style.underline().effect(id),
+                Err(_) => style,
+            },
+            _ => style,
+        };
     }
     style
 }
 
-fn line_break() -> Chunk {
-    Chunk {
-        text: "\n".to_string(),
-        style: None,
-    }
+#[derive(Default)]
+struct Writer {
+    builder: RichTextBuilder,
 }
 
-fn collect_blocks(blocks: &[serde_json::Value], out: &mut Vec<Chunk>) {
-    for (index, block) in blocks.iter().enumerate() {
+impl Writer {
+    /// `first` 写在第一行行首，`rest` 写在其余各行行首。
+    fn blocks(&mut self, blocks: &[Value], first: &str, rest: &str) {
+        if blocks.is_empty() {
+            self.builder.plain(first);
+        }
+        for (index, block) in blocks.iter().enumerate() {
+            if index > 0 {
+                self.builder.plain("\n");
+            }
+            self.block(block, if index == 0 { first } else { rest }, rest);
+        }
+    }
+
+    fn block(&mut self, node: &Value, first: &str, rest: &str) {
+        match kind(node) {
+            "heading" => {
+                let level = node.pointer("/attrs/level").or_else(|| node.get("level"));
+                let style = heading_style(level.and_then(Value::as_u64).unwrap_or(1));
+                self.line(node, style, first, rest);
+            }
+            "codeBlock" => {
+                let style = RichSpanStyle::new()
+                    .family(MONOSPACE)
+                    .size_em(CODE_BLOCK_EM);
+                self.line(node, style, first, rest);
+            }
+            "horizontalRule" => {
+                self.builder.plain(first).plain(RULE);
+            }
+            "blockquote" => self.blocks(
+                children(node),
+                &format!("{first}{QUOTE}"),
+                &format!("{rest}{QUOTE}"),
+            ),
+            "bulletList" => {
+                for (index, item) in children(node).iter().enumerate() {
+                    self.item(item, index, BULLET, first, rest);
+                }
+            }
+            "orderedList" => {
+                let start = node.pointer("/attrs/start").and_then(Value::as_u64);
+                for (index, item) in children(node).iter().enumerate() {
+                    let marker = format!("{}. ", start.unwrap_or(1) + index as u64);
+                    self.item(item, index, &marker, first, rest);
+                }
+            }
+            // 未知节点降级：容器按块抽取文本，行内内容当作段落。
+            "" | "paragraph" => self.line(node, RichSpanStyle::new(), first, rest),
+            _ if children(node)
+                .iter()
+                .any(|child| child.get("content").is_some()) =>
+            {
+                self.blocks(children(node), first, rest);
+            }
+            _ => self.line(node, RichSpanStyle::new(), first, rest),
+        }
+    }
+
+    fn item(&mut self, item: &Value, index: usize, marker: &str, first: &str, rest: &str) {
         if index > 0 {
-            out.push(line_break());
+            self.builder.plain("\n");
         }
-        collect_block(block, out);
+        let lead = if index == 0 { first } else { rest };
+        self.blocks(
+            children(item),
+            &format!("{lead}{marker}"),
+            &format!("{rest}{INDENT}"),
+        );
     }
-}
 
-fn collect_block(node: &serde_json::Value, out: &mut Vec<Chunk>) {
-    let kind = node.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    match kind {
-        "paragraph" => collect_inline(node, RichSpanStyle::new(), out),
-        "heading" => {
-            let level = node.get("level").and_then(|v| v.as_u64()).unwrap_or(1);
-            collect_inline(node, heading_style(level), out);
-        }
-        "blockquote" => {
-            if let Some(blocks) = node.get("content").and_then(|v| v.as_array()) {
-                for (index, block) in blocks.iter().enumerate() {
-                    if index > 0 {
-                        out.push(line_break());
-                    }
-                    out.push(Chunk {
-                        text: "❝ ".to_string(),
-                        style: None,
-                    });
-                    collect_block(block, out);
-                }
-            }
-        }
-        // 列表项转纯文本行（不带序号/圆点前缀，语义由展示层处理）。
-        "bulletList" | "orderedList" => {
-            if let Some(items) = node.get("content").and_then(|v| v.as_array()) {
-                for (index, item) in items.iter().enumerate() {
-                    if index > 0 {
-                        out.push(line_break());
-                    }
-                    collect_block(item, out);
-                }
-            }
-        }
-        "listItem" | "doc" => {
-            if let Some(blocks) = node.get("content").and_then(|v| v.as_array()) {
-                collect_blocks(blocks, out);
-            }
-        }
-        // 未知节点降级：容器按块递归抽取文本，叶子带 text 字段则取其文本。
-        _ => {
-            if let Some(blocks) = node.get("content").and_then(|v| v.as_array()) {
-                if !blocks.is_empty() {
-                    collect_blocks(blocks, out);
-                    return;
-                }
-            }
-            collect_inline(node, RichSpanStyle::new(), out);
-        }
+    fn line(&mut self, node: &Value, style: RichSpanStyle, first: &str, rest: &str) {
+        self.builder.plain(first);
+        self.inline(node, &style, rest);
     }
-}
 
-fn collect_inline(node: &serde_json::Value, base: RichSpanStyle, out: &mut Vec<Chunk>) {
-    let kind = node.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    match kind {
-        "text" => {
-            let text = node.get("text").and_then(|v| v.as_str()).unwrap_or("");
-            if text.is_empty() {
-                return;
-            }
-            let style = match node.get("marks").and_then(|v| v.as_array()) {
-                Some(marks) => apply_marks(base.clone(), marks),
-                None => base.clone(),
-            };
-            out.push(Chunk {
-                text: text.to_string(),
-                style: (!style.is_empty()).then_some(style),
-            });
+    fn inline(&mut self, node: &Value, base: &RichSpanStyle, rest: &str) {
+        if let Some(target) = mention_target(node) {
+            self.builder
+                .object(mention_object(&target, mention_label(node)));
+            return;
         }
-        "hardBreak" => out.push(line_break()),
-        _ => {
-            if let Some(children) = node.get("content").and_then(|v| v.as_array()) {
-                for child in children {
-                    collect_inline(child, base.clone(), out);
+        if kind(node) == "hardBreak" {
+            self.builder.plain("\n").plain(rest);
+            return;
+        }
+        if let Some(text) = node.get("text").and_then(Value::as_str) {
+            let marks = node.get("marks").and_then(Value::as_array);
+            let style = apply_marks(base.clone(), marks.map_or(&[], Vec::as_slice));
+            for (index, part) in text.split('\n').enumerate() {
+                if index > 0 {
+                    self.builder.plain("\n").plain(rest);
                 }
-            } else if let Some(text) = node.get("text").and_then(|v| v.as_str()) {
-                if !text.is_empty() {
-                    out.push(Chunk {
-                        text: text.to_string(),
-                        style: (!base.is_empty()).then_some(base),
-                    });
+                if style.is_empty() {
+                    self.builder.plain(part);
+                } else if !part.is_empty() {
+                    self.builder.push(part, style.clone());
                 }
             }
+            return;
+        }
+        for child in children(node) {
+            self.inline(child, base, rest);
         }
     }
-}
-
-fn chunks_to_rich(chunks: Vec<Chunk>) -> RichText {
-    if chunks.is_empty() {
-        return RichText::new("");
-    }
-    let mut builder = RichText::builder();
-    for chunk in chunks {
-        if chunk.text.is_empty() {
-            continue;
-        }
-        match chunk.style {
-            Some(style) if !style.is_empty() => {
-                builder.push(&chunk.text, style);
-            }
-            _ => {
-                builder.plain(&chunk.text);
-            }
-        }
-    }
-    builder.build()
 }
 
 // ---- rich → tiptap ----
 
-fn marks_of(style: &RichSpanStyle) -> Vec<&'static str> {
+/// 一行去掉行首记号后的内容。
+#[derive(Clone, Copy)]
+struct Line<'a> {
+    text: &'a str,
+    start: usize,
+}
+
+enum Marker {
+    Bullet,
+    Ordered(u64),
+}
+
+impl<'a> Line<'a> {
+    fn new(text: &'a str, start: usize) -> Self {
+        Self { text, start }
+    }
+
+    fn skip(&self, bytes: usize) -> Self {
+        Self {
+            text: &self.text[bytes..],
+            start: self.start + bytes,
+        }
+    }
+
+    fn without(&self, prefix: &str) -> Option<Self> {
+        self.text
+            .starts_with(prefix)
+            .then(|| self.skip(prefix.len()))
+    }
+
+    fn marker(&self) -> Option<(Marker, Self)> {
+        if let Some(content) = self.without(BULLET) {
+            return Some((Marker::Bullet, content));
+        }
+        let digits = self.text.bytes().take_while(u8::is_ascii_digit).count();
+        if !(1..=3).contains(&digits) || !self.text[digits..].starts_with(". ") {
+            return None;
+        }
+        let number = self.text[..digits].parse().ok()?;
+        Some((Marker::Ordered(number), self.skip(digits + 2)))
+    }
+}
+
+struct Reader<'a> {
+    rich: &'a RichText,
+}
+
+impl Reader<'_> {
+    fn blocks(&self, lines: &[Line<'_>]) -> Vec<Value> {
+        let mut blocks = Vec::new();
+        let mut rest = lines;
+        while let Some(line) = rest.first() {
+            let (block, used) = if line.without(QUOTE).is_some() {
+                let quoted: Vec<_> = rest.iter().map_while(|line| line.without(QUOTE)).collect();
+                (node("blockquote", self.blocks(&quoted)), quoted.len())
+            } else if let Some((marker, _)) = line.marker() {
+                self.list(&marker, rest)
+            } else if line.text == RULE {
+                (json!({ "type": "horizontalRule" }), 1)
+            } else if self.is_code(line) {
+                let code: Vec<_> = rest
+                    .iter()
+                    .take_while(|line| self.is_code(line))
+                    .map(|line| line.text)
+                    .collect();
+                let text = json!({ "type": "text", "text": code.join("\n") });
+                (node("codeBlock", vec![text]), code.len())
+            } else {
+                (self.text_block(line), 1)
+            };
+            blocks.push(block);
+            rest = &rest[used..];
+        }
+        blocks
+    }
+
+    fn list(&self, first: &Marker, lines: &[Line<'_>]) -> (Value, usize) {
+        let mut items = Vec::new();
+        let mut used = 0;
+        while let Some((marker, content)) = lines.get(used).and_then(Line::marker) {
+            if std::mem::discriminant(&marker) != std::mem::discriminant(first) {
+                break;
+            }
+            let mut inner = vec![content];
+            inner.extend(
+                lines[used + 1..]
+                    .iter()
+                    .map_while(|line| line.without(INDENT)),
+            );
+            used += inner.len();
+            items.push(node("listItem", self.blocks(&inner)));
+        }
+        let list = match first {
+            Marker::Bullet => node("bulletList", items),
+            Marker::Ordered(1) => node("orderedList", items),
+            Marker::Ordered(start) => {
+                let mut list = node("orderedList", items);
+                list["attrs"] = json!({ "start": start });
+                list
+            }
+        };
+        (list, used)
+    }
+
+    fn styles(&self, line: &Line<'_>) -> impl Iterator<Item = &RichSpanStyle> {
+        let range = line.start..line.start + line.text.len();
+        self.rich
+            .spans()
+            .iter()
+            .filter(move |(run, _)| run.start < range.end && range.start < run.end)
+            .map(|(_, style)| style)
+    }
+
+    fn is_code(&self, line: &Line<'_>) -> bool {
+        self.styles(line).any(is_code_block)
+    }
+
+    fn text_block(&self, line: &Line<'_>) -> Value {
+        let level = self
+            .styles(line)
+            .find_map(|style| style.shape.size_em)
+            .and_then(|size| HEADING_EM.iter().position(|em| *em == size));
+        let content = self.inline(line, level.is_some());
+        match level {
+            Some(level) => {
+                let mut heading = node("heading", content);
+                heading["attrs"] = json!({ "level": level + 1 });
+                heading
+            }
+            None => node("paragraph", content),
+        }
+    }
+
+    fn inline(&self, line: &Line<'_>, heading: bool) -> Vec<Value> {
+        let range = line.start..line.start + line.text.len();
+        let objects: Vec<_> = self
+            .rich
+            .objects()
+            .iter()
+            .filter(|(offset, _)| range.contains(offset))
+            .collect();
+        let mut bounds = BTreeSet::from([range.start, range.end]);
+        for (run, _) in self.rich.spans().iter() {
+            bounds.extend([run.start, run.end].iter().filter(|at| range.contains(at)));
+        }
+        for (offset, _) in &objects {
+            bounds.extend([*offset, offset + OBJECT_REPLACEMENT.len_utf8()]);
+        }
+        let points: Vec<usize> = bounds.into_iter().collect();
+        let mut parts = Vec::new();
+        for pair in points.windows(2) {
+            let (start, end) = (pair[0], pair[1]);
+            let object = objects.iter().find(|(offset, _)| *offset == start);
+            if let Some((_, object)) = object {
+                parts.extend(mention_json(object));
+                continue;
+            }
+            let mut text = json!({ "type": "text", "text": &self.rich.text()[start..end] });
+            let marks = self
+                .rich
+                .style_at(start)
+                .map_or_else(Vec::new, |style| marks_of(style, heading));
+            if !marks.is_empty() {
+                text["marks"] = marks.into();
+            }
+            parts.push(text);
+        }
+        parts
+    }
+}
+
+fn node(kind: &str, content: Vec<Value>) -> Value {
+    if content.is_empty() {
+        json!({ "type": kind })
+    } else {
+        json!({ "type": kind, "content": content })
+    }
+}
+
+fn mention_json(object: &RichObject) -> Option<Value> {
+    let target = parse_entity(&interned(object.id as usize)?)?;
+    Some(mention_node(&target, object.tag_label()?))
+}
+
+fn is_monospace(style: &RichSpanStyle) -> bool {
+    style.shape.family.as_deref() == Some(MONOSPACE)
+}
+
+fn is_code_block(style: &RichSpanStyle) -> bool {
+    is_monospace(style) && style.shape.size_em == Some(CODE_BLOCK_EM)
+}
+
+fn marks_of(style: &RichSpanStyle, heading: bool) -> Vec<Value> {
+    let mark = |kind: &str| json!({ "type": kind });
+    let decoration = style.paint.decoration.unwrap_or_default();
+    let link = style
+        .effect
+        .and_then(|id| interned(id.into()))
+        .and_then(|link| serde_json::from_str(&link).ok());
     let mut marks = Vec::new();
-    if style.shape.weight.is_some_and(|weight| weight >= 600) {
-        marks.push("bold");
+    // 标题本来就是粗体，不再记一次。
+    if !heading && style.shape.weight.is_some_and(|weight| weight >= 600) {
+        marks.push(mark("bold"));
     }
     if style.shape.italic == Some(true) {
-        marks.push("italic");
+        marks.push(mark("italic"));
     }
-    if style
-        .paint
-        .decoration
-        .is_some_and(|decoration| decoration.line_through)
-    {
-        marks.push("strike");
+    if decoration.line_through {
+        marks.push(mark("strike"));
     }
+    if decoration.underline && link.is_none() {
+        marks.push(mark("underline"));
+    }
+    if is_monospace(style) {
+        marks.push(mark("code"));
+    }
+    marks.extend(link);
     marks
 }
 
-fn paragraph_json(
-    line: &str,
-    range: &Range<usize>,
-    runs: &[(Range<usize>, &RichSpanStyle)],
-) -> String {
-    let mut bounds: BTreeSet<usize> = [range.start, range.end].into_iter().collect();
-    for (run, _) in runs {
-        if run.start > range.start && run.start < range.end {
-            bounds.insert(run.start);
-        }
-        if run.end > range.start && run.end < range.end {
-            bounds.insert(run.end);
-        }
+/// 标题只占一行：在标题末尾换行后，新的一行回到正文样式。
+pub fn end_headings_at_line_breaks(rich: &mut RichText) {
+    let breaks: Vec<_> = rich
+        .text()
+        .match_indices('\n')
+        .map(|(at, _)| at)
+        .filter(|at| {
+            rich.style_at(*at)
+                .is_some_and(|style| style.shape.size_em.is_some() && !is_code_block(style))
+        })
+        .collect();
+    for at in breaks {
+        rich.set_span(at..at + 1, RichSpanStyle::new());
     }
-    let points: Vec<usize> = bounds.into_iter().collect();
-    let mut parts = Vec::new();
-    for window in points.windows(2) {
-        let (start, end) = (window[0], window[1]);
-        let segment = &line[start - range.start..end - range.start];
-        if segment.is_empty() {
-            continue;
-        }
-        let marks = runs
-            .iter()
-            .find(|(run, _)| run.start <= start && start < run.end)
-            .map_or_else(Vec::new, |(_, style)| marks_of(style));
-        parts.push(text_node_json(segment, &marks));
-    }
-    if parts.is_empty() {
-        return r#"{"type":"paragraph"}"#.to_string();
-    }
-    format!(r#"{{"type":"paragraph","content":[{}]}}"#, parts.join(","))
-}
-
-fn text_node_json(text: &str, marks: &[&str]) -> String {
-    let encoded = serde_json::to_string(text).unwrap_or_default();
-    if marks.is_empty() {
-        return format!(r#"{{"type":"text","text":{encoded}}}"#);
-    }
-    let list = marks
-        .iter()
-        .map(|mark| format!(r#"{{"type":"{mark}"}}"#))
-        .collect::<Vec<_>>()
-        .join(",");
-    format!(r#"{{"type":"text","text":{encoded},"marks":[{list}]}}"#)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn marks_at(rich: &RichText, byte: usize) -> Vec<&'static str> {
-        rich.spans().at(byte).map_or_else(Vec::new, marks_of)
+    fn text(text: &str) -> Value {
+        json!({ "type": "text", "text": text })
+    }
+
+    fn marked(value: &str, marks: &[&str]) -> Value {
+        let marks: Vec<_> = marks.iter().map(|mark| json!({ "type": mark })).collect();
+        json!({ "type": "text", "text": value, "marks": marks })
+    }
+
+    fn paragraph(content: Vec<Value>) -> Value {
+        node("paragraph", content)
+    }
+
+    fn item(value: &str) -> Value {
+        node("listItem", vec![paragraph(vec![text(value)])])
+    }
+
+    fn doc(content: Vec<Value>) -> Value {
+        json!({ "type": "doc", "content": content })
+    }
+
+    fn saved(rich: &RichText) -> Value {
+        serde_json::from_str(&rich_to_tiptap(rich)).unwrap()
+    }
+
+    #[track_caller]
+    fn assert_kept(content: Vec<Value>, shown: &str) {
+        let document = doc(content);
+        let rich = tiptap_to_rich(&document.to_string());
+        assert_eq!(rich.text(), shown);
+        assert_eq!(saved(&rich), document);
     }
 
     #[test]
-    fn roundtrip_preserves_text_and_marks() {
-        let mut builder = RichText::builder();
-        builder.plain("今天也");
-        builder.push("辛苦了", RichSpanStyle::new().bold().italic(true));
-        builder.plain("，明天见。");
-        let rich = builder.build();
-
-        let tiptap = rich_to_tiptap(&rich);
-        let back = tiptap_to_rich(&tiptap);
-
-        assert_eq!(back.text(), "今天也辛苦了，明天见。");
-        let hard = rich.text().find("辛苦了").unwrap();
-        for offset in 0..rich.text().len() {
-            assert_eq!(
-                marks_at(&back, offset),
-                marks_at(&rich, offset),
-                "offset {offset}"
-            );
-        }
-        assert!(hard > 0);
+    fn headings_and_marks_survive_editing() {
+        let link = json!({ "type": "link", "attrs": { "href": "https://example.com" } });
+        assert_kept(
+            vec![
+                json!({ "type": "heading", "attrs": { "level": 2 }, "content": [text("标题")] }),
+                paragraph(vec![
+                    text("今天"),
+                    marked("加粗", &["bold", "italic"]),
+                    marked("旧文", &["strike"]),
+                    marked("下划线", &["underline"]),
+                    marked("代码", &["code"]),
+                    json!({ "type": "text", "text": "链接", "marks": [link] }),
+                ]),
+                json!({ "type": "horizontalRule" }),
+                paragraph(vec![]),
+                node("codeBlock", vec![text("第一行\n第二行")]),
+            ],
+            "标题\n今天加粗旧文下划线代码链接\n———\n\n第一行\n第二行",
+        );
     }
 
     #[test]
-    fn roundtrip_multiline_with_strike() {
-        let mut builder = RichText::builder();
-        builder.plain("第一行");
-        builder.push("重点", RichSpanStyle::new().line_through());
-        builder.plain("\n第二行");
-        let rich = builder.build();
-
-        let back = tiptap_to_rich(&rich_to_tiptap(&rich));
-        assert_eq!(back.text(), "第一行重点\n第二行");
-        let hit = rich.text().find("重点").unwrap();
-        assert_eq!(marks_at(&back, hit), vec!["strike"]);
-        let plain = rich.text().find("第二行").unwrap();
-        assert!(marks_at(&back, plain).is_empty());
+    fn lists_and_quotes_survive_editing() {
+        assert_kept(
+            vec![
+                node(
+                    "bulletList",
+                    vec![
+                        node(
+                            "listItem",
+                            vec![
+                                paragraph(vec![text("外层")]),
+                                paragraph(vec![text("同一条的第二段")]),
+                                node("orderedList", vec![item("内层一"), item("内层二")]),
+                            ],
+                        ),
+                        item("第二条"),
+                    ],
+                ),
+                json!({
+                    "type": "orderedList",
+                    "attrs": { "start": 3 },
+                    "content": [item("第三")]
+                }),
+                node(
+                    "blockquote",
+                    vec![
+                        paragraph(vec![text("引用")]),
+                        node("bulletList", vec![item("引用里的条目")]),
+                    ],
+                ),
+                paragraph(vec![text("结尾")]),
+            ],
+            "• 外层\n  同一条的第二段\n  1. 内层一\n  2. 内层二\n• 第二条\n3. 第三\n❝ 引用\n❝ • 引用里的条目\n结尾",
+        );
     }
 
     #[test]
-    fn plain_text_is_wrapped_like_legacy_contract() {
-        let rich = tiptap_to_rich("第一行\n第二行\r\n第三行");
-        assert_eq!(rich.text(), "第一行\n第二行\n第三行");
+    fn mentions_survive_editing_and_ignore_tint() {
+        let erin = EntityRef {
+            entity_type: "character".into(),
+            entity_id: "character_1".into(),
+        };
+        let document = doc(vec![paragraph(vec![
+            text("由"),
+            mention_node(&erin, "艾琳"),
+            text("看守"),
+        ])]);
+        let rich = tiptap_to_rich(&document.to_string());
+        assert_eq!(rich.objects().len(), 1);
+        let tinted = tint_mentions(&rich, [0.1, 0.5, 0.4, 1.0]);
+        assert_ne!(tinted, rich);
+        assert_eq!(untint_mentions(&tinted), rich);
+
+        let mut edited = tinted;
+        edited.replace_range(0.."由".len(), "一直由");
+        assert_eq!(
+            saved(&edited),
+            doc(vec![paragraph(vec![
+                text("一直由"),
+                mention_node(&erin, "艾琳"),
+                text("看守"),
+            ])])
+        );
+    }
+
+    #[test]
+    fn typing_after_a_heading_returns_to_body_text() {
+        let document = doc(vec![
+            json!({ "type": "heading", "attrs": { "level": 1 }, "content": [text("标题")] }),
+        ]);
+        let mut rich = tiptap_to_rich(&document.to_string());
+        let end = rich.text().len();
+        let style = rich.style_at(0).cloned().unwrap();
+        rich.replace_range(end..end, "\n");
+        rich.set_span(end..end + 1, style);
+        end_headings_at_line_breaks(&mut rich);
+        assert!(rich.style_at(end).is_none_or(RichSpanStyle::is_empty));
+        assert!(rich.style_at(0).is_some());
+    }
+
+    #[test]
+    fn plain_text_becomes_paragraphs() {
+        let rich = tiptap_to_rich("第一行\n第二行\r\n说\"引号\"");
+        assert_eq!(rich.text(), "第一行\n第二行\n说\"引号\"");
         assert!(rich.spans().is_empty());
-
-        let tiptap = rich_to_tiptap(&rich);
         assert_eq!(
-            tiptap,
-            concat!(
-                r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"第一行"}]},"#,
-                r#"{"type":"paragraph","content":[{"type":"text","text":"第二行"}]},"#,
-                r#"{"type":"paragraph","content":[{"type":"text","text":"第三行"}]}]}"#
-            )
+            saved(&rich),
+            doc(vec![
+                paragraph(vec![text("第一行")]),
+                paragraph(vec![text("第二行")]),
+                paragraph(vec![text("说\"引号\"")]),
+            ])
+        );
+        let other = r#"{"type":"paragraph","content":[{"type":"text","text":"x"}]}"#;
+        assert_eq!(tiptap_to_rich(other).text(), other);
+    }
+
+    #[test]
+    fn unknown_nodes_and_hard_breaks_degrade_to_lines() {
+        let document = doc(vec![
+            paragraph(vec![text("a"), json!({ "type": "hardBreak" }), text("b")]),
+            node("fancyCard", vec![paragraph(vec![text("卡片")])]),
+            paragraph(vec![text("后")]),
+        ]);
+        assert_eq!(
+            tiptap_to_rich(&document.to_string()).text(),
+            "a\nb\n卡片\n后"
         );
     }
 
     #[test]
-    fn non_doc_json_falls_back_to_plain_text() {
-        let rich = tiptap_to_rich(r#"{"type":"paragraph","content":[{"type":"text","text":"x"}]}"#);
-        assert_eq!(
-            rich.text(),
-            r#"{"type":"paragraph","content":[{"type":"text","text":"x"}]}"#
-        );
-    }
-
-    #[test]
-    fn blocks_and_marks_convert() {
-        let doc = serde_json::json!({
-            "type": "doc",
-            "content": [
-                {"type": "heading", "level": 2, "content": [{"type": "text", "text": "标题"}]},
-                {"type": "paragraph", "content": [
-                    {"type": "text", "text": "加粗", "marks": [{"type": "bold"}]},
-                    {"type": "text", "text": "斜体", "marks": [{"type": "italic"}]}
-                ]},
-                {"type": "paragraph", "content": [
-                    {"type": "text", "text": "旧文", "marks": [{"type": "strike"}]}
-                ]},
-                {"type": "blockquote", "content": [
-                    {"type": "paragraph", "content": [{"type": "text", "text": "引用"}]}
-                ]},
-                {"type": "bulletList", "content": [
-                    {"type": "listItem", "content": [
-                        {"type": "paragraph", "content": [{"type": "text", "text": "条目"}]}
-                    ]}
-                ]},
-                {"type": "paragraph", "content": [
-                    {"type": "text", "text": "a"},
-                    {"type": "hardBreak"},
-                    {"type": "text", "text": "b"}
-                ]}
-            ]
-        });
-        let rich = tiptap_to_rich(&doc.to_string());
-        assert_eq!(rich.text(), "标题\n加粗斜体\n旧文\n❝ 引用\n条目\na\nb");
-
-        let title = rich.text().find("标题").unwrap();
-        let title_span = rich.spans().at(title).expect("heading styled");
-        assert_eq!(title_span.shape.weight, Some(700));
-        assert_eq!(title_span.shape.size_em, Some(1.5));
-
-        let bold = rich.text().find("加粗").unwrap();
-        assert_eq!(marks_at(&rich, bold), vec!["bold"]);
-        let italic = rich.text().find("斜体").unwrap();
-        assert_eq!(marks_at(&rich, italic), vec!["italic"]);
-        let strike = rich.text().find("旧文").unwrap();
-        assert_eq!(marks_at(&rich, strike), vec!["strike"]);
-        let quote = rich.text().find("引用").unwrap();
-        assert!(marks_at(&rich, quote).is_empty());
-    }
-
-    #[test]
-    fn unknown_nodes_degrade_to_plain_text() {
-        let doc = serde_json::json!({
-            "type": "doc",
-            "content": [
-                {"type": "paragraph", "content": [{"type": "text", "text": "前"}]},
-                {"type": "fancyCard", "content": [
-                    {"type": "paragraph", "content": [{"type": "text", "text": "卡片"}]}
-                ]},
-                {"type": "paragraph", "content": [{"type": "text", "text": "后"}]}
-            ]
-        });
-        let rich = tiptap_to_rich(&doc.to_string());
-        assert_eq!(rich.text(), "前\n卡片\n后");
-    }
-
-    #[test]
-    fn empty_inputs_match_legacy_empty_document() {
-        assert_eq!(rich_to_tiptap(&RichText::new("")), EMPTY_DOCUMENT);
-        assert_eq!(tiptap_to_rich("").text(), "");
-        assert!(tiptap_to_rich("").spans().is_empty());
+    fn empty_inputs_match_the_empty_document() {
+        let empty: Value = serde_json::from_str(EMPTY_DOCUMENT).unwrap();
+        assert_eq!(saved(&RichText::new("")), empty);
         assert_eq!(tiptap_to_rich(EMPTY_DOCUMENT).text(), "");
         assert!(tiptap_to_rich("   \n  ").text().is_empty());
-    }
-
-    #[test]
-    fn legacy_storage_shape_is_stable() {
-        let mut builder = RichText::builder();
-        builder.push("粗", RichSpanStyle::new().bold());
-        let tiptap = rich_to_tiptap(&builder.build());
-        assert_eq!(
-            tiptap,
-            r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"粗","marks":[{"type":"bold"}]}]}]}"#
-        );
-        assert!(serde_json::from_str::<serde_json::Value>(&tiptap).is_ok());
-    }
-
-    #[test]
-    fn text_is_json_escaped() {
-        let rich = RichText::new("说\"引号\"\n与\\斜杠");
-        let tiptap = rich_to_tiptap(&rich);
-        assert!(tiptap.contains(r#"\"引号\""#));
-        assert!(tiptap.contains(r#"\\斜杠"#));
-        let back = tiptap_to_rich(&tiptap);
-        assert_eq!(back.text(), "说\"引号\"\n与\\斜杠");
     }
 }

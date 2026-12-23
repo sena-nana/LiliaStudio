@@ -50,6 +50,7 @@ use crate::{
             load_vector_candidates_for_model, rank_vector_candidates, upsert_embedding,
             RagIndexStatus, VectorMatch,
         },
+        references::sync_object,
         relation_workspace::{relation_suggestions, RelationSuggestion},
         sample::create_sample_project,
         search::{semantic_search_results, SearchResult},
@@ -184,10 +185,12 @@ impl Studio {
         draft.title = required(&draft.title, "请填写标题")?;
         self.write(|connection| {
             let entries = EntryRepository::new(connection);
-            match id {
+            let saved = match id {
                 Some(id) => entries.update(id, draft),
                 None => entries.create(draft),
-            }
+            }?;
+            sync_object(connection, &entity("entry", &saved.id))?;
+            entries.get(&saved.id).map(|entry| entry.unwrap_or(saved))
         })
     }
 
@@ -199,10 +202,12 @@ impl Studio {
         draft.name = required(&draft.name, "请填写姓名")?;
         self.write(|connection| {
             let characters = CharacterRepository::new(connection);
-            match id {
+            let saved = match id {
                 Some(id) => characters.update(id, draft),
                 None => characters.create(draft),
-            }
+            }?;
+            sync_object(connection, &entity("character", &saved.id))?;
+            Ok(saved)
         })
     }
 
@@ -215,10 +220,12 @@ impl Studio {
         draft.title = required(&draft.title, "请填写标题")?;
         self.write(|connection| {
             let events = EventRepository::new(connection);
-            match id {
+            let saved = match id {
                 Some(id) => events.update(id, draft, participants),
                 None => events.create(draft, participants),
-            }
+            }?;
+            sync_object(connection, &entity("event", &saved.id))?;
+            Ok(saved)
         })
     }
 
@@ -226,10 +233,12 @@ impl Studio {
         draft.subject = required(&draft.subject, "请填写主语")?;
         self.write(|connection| {
             let axioms = AxiomRepository::new(connection);
-            match id {
+            let saved = match id {
                 Some(id) => axioms.update(id, draft),
                 None => axioms.create(draft),
-            }
+            }?;
+            sync_object(connection, &entity("axiom", &saved.id))?;
+            Ok(saved)
         })
     }
 
@@ -688,6 +697,13 @@ impl Studio {
         action: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T, String> {
         self.state.with_transaction(action)
+    }
+}
+
+fn entity(entity_type: &str, entity_id: &str) -> EntityRef {
+    EntityRef {
+        entity_type: entity_type.into(),
+        entity_id: entity_id.into(),
     }
 }
 

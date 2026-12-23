@@ -6,6 +6,7 @@ use crate::domain::{
     character::{Character, CharacterRepository},
     entry::{Entry, EntryRepository},
     event::{Event, EventParticipant, EventRepository},
+    object_ref::{ObjectRef, ObjectRefRepository},
     relation::{Relation, RelationRepository},
 };
 use crate::services::character_growth::{list_growth_workspace, CharacterGrowthWorkspaceSnapshot};
@@ -20,6 +21,7 @@ pub struct LibraryProjectSnapshot {
     pub participants: Vec<EventParticipant>,
     pub axioms: Vec<Axiom>,
     pub relations: Vec<Relation>,
+    pub references: Vec<ObjectRef>,
     pub growth: CharacterGrowthWorkspaceSnapshot,
 }
 
@@ -35,6 +37,7 @@ pub fn load_project_snapshot(
         participants: EventRepository::new(connection).list_project_participants(project_id)?,
         axioms: AxiomRepository::new(connection).list_active(project_id)?,
         relations: RelationRepository::new(connection).list_project(project_id)?,
+        references: ObjectRefRepository::new(connection).list_project(project_id)?,
         growth: list_growth_workspace(connection, project_id)?,
     })
 }

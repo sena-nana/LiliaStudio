@@ -4,6 +4,7 @@ pub mod character_trait_delta;
 pub mod entry;
 pub mod entry_rich_text;
 pub mod event;
+pub mod object_ref;
 pub mod project;
 pub mod relation;
 pub mod shared;

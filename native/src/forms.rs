@@ -77,7 +77,7 @@ impl EntryForm {
         }
     }
 
-    /// 富文本转换会丢掉列表、标题等结构，所以没有改动的正文和摘要保留原文。
+    /// 富文本转换不保留未知节点，所以没有改动的正文和摘要保留原文。
     pub fn draft(&self, project_id: &str, original: Option<&Entry>) -> EntryDraft {
         let loaded = original.map(Self::load);
         let kept = |unchanged: fn(&Self, &Self) -> bool, stored: fn(&Entry) -> &String| {

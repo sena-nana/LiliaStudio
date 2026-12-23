@@ -91,6 +91,15 @@ impl<'a> EntryRepository<'a> {
             .map(|entry| entry.expect("updated entry should exist"))
     }
 
+    /// 只替换正文，不改变最近修改时间；用于其他对象改名后的同步。
+    pub fn set_documents(&self, id: &str, summary: &str, body: &str) -> rusqlite::Result<()> {
+        self.connection.execute(
+            "UPDATE entries SET summary = ?2, body = ?3 WHERE id = ?1",
+            params![id, summary, body],
+        )?;
+        Ok(())
+    }
+
     pub fn soft_delete(&self, id: &str) -> rusqlite::Result<()> {
         let timestamp = now();
         self.connection.execute(
