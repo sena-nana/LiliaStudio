@@ -1736,6 +1736,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nana-icons-tabler"
+version = "0.1.0-alpha.1"
+source = "git+https://github.com/sena-nana/NanaUI?rev=53663d437741aefc1a90eae309bdc828d6a4fe68#53663d437741aefc1a90eae309bdc828d6a4fe68"
+dependencies = [
+ "nana-ui-core",
+]
+
+[[package]]
 name = "nana-naga"
 version = "30.0.1-nana.1"
 source = "git+https://github.com/sena-nana/NanaUI?rev=53663d437741aefc1a90eae309bdc828d6a4fe68#53663d437741aefc1a90eae309bdc828d6a4fe68"
@@ -1805,6 +1813,7 @@ dependencies = [
  "nana-diagnostics",
  "nana-frame-exchange",
  "nana-gpu",
+ "nana-icons-tabler",
  "nana-text",
  "nana-ui-accesskit",
  "nana-ui-code-editor",

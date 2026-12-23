@@ -1,244 +1,173 @@
+//! 资料：没有选中对象时是一类资料的清单，选中后是这个对象的档案。
+
 use std::sync::Arc;
 
-use ameya_core::{
-    domain::{character_trait_delta::CharacterTraitDeltaRecord, relation::EntityRef},
-    services::relation_workspace::relation_type_presets,
-};
+use ameya_core::domain::relation::EntityRef;
 use nana_ui::{
     code_editor::{RichTextEditor, RichTextEditorEvent},
     css,
     runtime::{
         view::{
-            chip, column, computed, dynamic, each, empty_state, footer_bar, group_block,
-            heading_row, heading_tools, list_item, number_input, row, segmented, segmented_option,
-            select, settings_row, status_badge, switch, text_input, when, widget, AnyView,
-            ChipElExt, IntoView, NumberInputElExt, SettingsRowElExt, StorePath,
+            column, computed, dynamic, each, each_virtual, empty_state, group_block, number_input,
+            row, select, settings_row, text_input, when, widget, AnyView, IntoView,
+            NumberInputElExt, SettingsRowElExt, StorePath, Writable,
         },
-        Activate, Card, Icon, IconButton, Icons, LengthSpec, SearchDropdownEvent, SelectChanged,
-        SelectOption, StatusTone, TextChanged,
+        Activate, Card, Icons, LengthSpec, SearchDropdownEvent, SelectChanged, SelectOption,
+        SemanticColorRole, TextChanged,
     },
-    theme::RadiusTier,
+    theme::{RadiusTier, SpacingStep, TypeRole},
     CardKind,
 };
 
 use super::{
-    action, area_field, body, field, heading, line_field, line_input, muted, object_picker, pair,
-    primary, quiet, scroll, section, split, switcher, tab, Msg,
+    captioned, dock, group, line_input, list_row, muted, object_picker, page_column, page_title,
+    passage, primary, property, quiet, raised, text_property, titlebar, typed, Msg,
 };
 use crate::{
     forms::{
         AxiomFormStoreFields, CharacterFormStoreFields, EntryFormStoreFields, EventFormStoreFields,
-        FormsStoreFields, ParticipantForm, RelationFormStoreFields, TraitFormStoreFields,
-        ENTRY_STATUSES,
+        FormsStoreFields, ParticipantForm, ENTRY_STATUSES,
     },
-    ui::{
-        entity_key, objects, parse_entity, send, title_of, DetailTab, Kind, ObjectRow, Selection,
-        Ui,
-    },
+    ui::{objects, parse_entity, send, title_of, Kind, ObjectRow, Selection, Ui},
 };
 
+/// 清单行的估算高度，实际高度由布局测量。
+const ROW_HEIGHT: f32 = 36.0;
+
 pub fn page(ui: Ui) -> impl IntoView {
-    split(list_pane(ui), detail_pane(ui))
-}
-
-// ---- 对象列表 ----
-
-fn list_pane(ui: Ui) -> impl IntoView {
-    let rows = computed(move || {
-        let (kind, filter) = (ui.kind.get(), ui.filter.get().trim().to_lowercase());
-        ui.library.with(|library| {
-            objects(library)
-                .into_iter()
-                .filter(|row| row.kind == kind && row.text.contains(&filter))
-                .collect::<Vec<ObjectRow>>()
-        })
-    });
-    let list = nana_ui::runtime::view::each_virtual(
-        rows,
-        |row: &ObjectRow| row.clone(),
-        38.0,
-        move |object| {
-            let entity = object.entity.clone();
-            list_item(object.title.clone())
-                .note(object.note.clone())
-                .detail(if object.links > 0 {
-                    format!("{} 关联", object.links)
-                } else {
-                    String::new()
-                })
-                .selected(move || {
-                    ui.selection.with(|selection| {
-                        selection.as_ref().and_then(Selection::entity) == Some(&entity)
-                    })
-                })
-                .on_cx(send::<_, Activate>(Msg::Open(object.entity)))
-        },
-    )
-    .grow();
-    let empty = computed(move || rows.with(Vec::is_empty).then(|| ui.kind.get()));
-    column()
-        .css(css! { width: 288px; flex-shrink: 0; height: 100%; })
-        .children((
-            heading_row(
-                heading(move || format!("{} {}", ui.kind.get().label(), rows.with(Vec::len))),
-                heading_tools(dynamic(ui.kind, |kind| {
-                    tool(Icons::Add, format!("新建{}", kind.label()), Msg::New(*kind))
-                }))
-                .inline(),
-            )
-            .css(css! { height: 48px; padding: 0 theme(space-xl) 0 theme(space-xxxl); width: 100%; flex-shrink: 0; }),
-            row()
-                .css(css! { padding: 0 theme(space-xl) theme(space-md) theme(space-xl); width: 100%; flex-shrink: 0; })
-                .children(line_input("筛选", "筛选名称或内容", ui.filter)),
-            dynamic(empty, move |kind: &Option<Kind>| match kind {
-                None => ().into_any(),
-                Some(_) if !ui.filter.get_untracked().trim().is_empty() => column()
-                    .css(css! { padding: theme(space-page) theme(space-xxxl); width: 100%; })
-                    .children(muted("没有匹配的对象，换个关键词试试。"))
-                    .into_any(),
-                Some(kind) => column()
-                    .css(css! { padding: theme(space-page) theme(space-xxxl); gap: theme(space-xl); width: 100%; align-items: flex-start; })
-                    .children((
-                        muted(format!("还没有{}。", kind.label())),
-                        action(format!("新建{}", kind.label()), Msg::New(*kind)),
-                    ))
-                    .into_any(),
-            }),
-            column()
-                .css(css! { flex-grow: 1; min-height: 0; width: 100%; padding: 0 theme(space-md) theme(space-md) theme(space-md); })
-                .children(list),
-        ))
-}
-
-// ---- 对象详情 ----
-
-fn detail_pane(ui: Ui) -> impl IntoView {
     dynamic(ui.editor, move |editor| match editor {
-        None => super::centered(
-            empty_state("选择一个对象")
-                .message(Some(Arc::from(
-                    "从左侧列表打开，或按 Ctrl K 在整个项目里查找。",
-                )))
-                .icon(Icons::File),
-        ),
-        Some(editor) => detail(ui, editor.kind).into_any(),
+        None => dynamic(ui.kind, move |kind| collection(ui, *kind)).into_any(),
+        Some(editor) => object(ui, editor.kind).into_any(),
     })
     .grow()
 }
 
-fn detail(ui: Ui, kind: Kind) -> impl IntoView {
-    let stored = computed(move || {
-        ui.selection
-            .with(|selection| selection.as_ref().and_then(Selection::entity).cloned())
+// ---- 清单 ----
+
+fn collection(ui: Ui, kind: Kind) -> impl IntoView {
+    let all = computed(move || {
+        ui.library.with(|library| {
+            objects(library)
+                .into_iter()
+                .filter(|row| row.kind == kind)
+                .collect::<Vec<ObjectRow>>()
+        })
     });
-    let tools = dynamic(stored, move |entity: &Option<EntityRef>| match entity {
-        None => ().into_any(),
-        Some(entity) => row()
-            .css(css! { gap: theme(space-xs); align-items: center; })
-            .children((
-                quiet("图谱", Msg::ShowInGraph(entity.clone())),
-                quiet("问助手", Msg::AskAbout(entity.clone())),
-                quiet("删除", Msg::Delete),
-            ))
-            .into_any(),
+    let rows = computed(move || {
+        let filter = ui.filter.get().trim().to_lowercase();
+        all.with(|rows| {
+            rows.iter()
+                .filter(|row| row.text.contains(&filter))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
     });
-    let title = move || {
-        let title = ui.editing_title();
-        if title.trim().is_empty() {
-            format!("未命名{}", kind.label())
-        } else {
-            title
-        }
-    };
+    let create = format!("新建{}", kind.label());
+    let blank = move || all.with(Vec::is_empty);
     column().css(css! { width: 100%; height: 100%; }).children((
-        super::page_header(title, tools),
-        when(
-            move || stored.with(Option::is_some),
+        when(blank, {
+            let create = create.clone();
             move || {
-                row()
-                    .css(css! { padding: theme(space-xl) theme(space-page) 0 theme(space-page); width: 100%; flex-shrink: 0; })
-                    .children(tabs(ui, kind))
+                super::centered(
+                    empty_state(format!("还没有{}", kind.label()))
+                        .message(Some(Arc::from(purpose(kind))))
+                        .icon(kind.icon())
+                        .action(primary(create.clone(), Msg::New(kind))),
+                )
+            }
+        }),
+        when(
+            move || !blank(),
+            move || {
+                page_column((
+                    page_title(
+                        kind.label(),
+                        (
+                            column().css(css! { width: 220px; }).children(line_input(
+                                "筛选",
+                                "筛选名称或内容",
+                                ui.filter,
+                            )),
+                            primary(create.clone(), Msg::New(kind)),
+                        ),
+                    ),
+                    when(
+                        move || rows.with(Vec::is_empty),
+                        || muted("没有匹配的对象，换个关键词试试。"),
+                    ),
+                    each_virtual(rows, ObjectRow::clone, ROW_HEIGHT, |object| {
+                        list_row(object.title)
+                            .note(object.note)
+                            .detail(if object.links > 0 {
+                                format!("{} 关联", object.links)
+                            } else {
+                                String::new()
+                            })
+                            .on_cx(send::<_, Activate>(Msg::Open(object.entity)))
+                    })
+                    .within_nearest_scroll()
+                    .measured()
+                    .gap_step(SpacingStep::Xxs),
+                ))
             },
-        ),
-        scroll(
-            column()
-                .css(css! { padding: theme(space-xxxl) theme(space-page) theme(space-page) theme(space-page); width: 100%; max-width: 760px; })
-                .children(dynamic(ui.detail_tab, move |tab| match tab {
-                    DetailTab::Profile => profile(ui, kind),
-                    DetailTab::Relations => relations(ui).into_any(),
-                    DetailTab::Growth => growth(ui).into_any(),
-                })),
-        ),
-        footer(ui),
+        )
+        .grow(),
     ))
 }
 
-fn tabs(ui: Ui, kind: Kind) -> impl IntoView {
-    let mut tabs = vec![
-        tab(DetailTab::Profile, Icons::File, "档案"),
-        tab(DetailTab::Relations, Icons::Nodes, "关系"),
-    ];
-    if kind == Kind::Character {
-        tabs.push(tab(DetailTab::Growth, Icons::Chart, "成长"));
+fn purpose(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Entry => "词条记录地点、组织、物品和概念，是其他资料引用的基础。",
+        Kind::Character => "角色记录动机、目标和恐惧，成长会随事件累计。",
+        Kind::Event => "事件排进时间线，并把参与的角色连在一起。",
+        Kind::Axiom => "规则写明世界里什么成立，审计据此检查冲突。",
     }
-    switcher("详情", tabs, ui.detail_tab, move |tab| {
-        ui.detail_tab.set(tab);
-    })
 }
 
-fn footer(ui: Ui) -> impl IntoView {
+// ---- 档案 ----
+
+fn object(ui: Ui, kind: Kind) -> impl IntoView {
+    column().css(css! { width: 100%; height: 100%; }).children((
+        page_column((
+            page_title(move || titlebar::object_title(ui, kind), ()),
+            profile(ui, kind),
+        )),
+        save_bar(ui),
+    ))
+}
+
+fn save_bar(ui: Ui) -> impl IntoView {
     let dirty = computed(move || ui.dirty());
     let fresh = computed(move || {
         ui.selection
             .with(|selection| matches!(selection, Some(Selection::New(_))))
     });
+    let label = move |new: &'static str, existing: &'static str| {
+        move || if fresh.get() { new } else { existing }.to_string()
+    };
     when(
         move || dirty.get() || fresh.get(),
         move || {
-            widget(footer_bar())
-                .css(css! { align-items: center; padding: theme(space-lg) theme(space-xxxl) theme(space-lg) theme(space-page); })
-                .children((
-                    column()
-                        .css(css! { flex-grow: 1; flex-basis: 0; min-width: 0; })
-                        .children(dynamic(ui.form_error, move |error| match error {
-                            Some(error) => status_badge(Arc::<str>::from(error.as_str()))
-                                .tone(StatusTone::Danger)
-                                .into_any(),
-                            None => muted(move || {
-                                if fresh.get() {
-                                    "尚未创建"
-                                } else {
-                                    "未保存"
-                                }
-                                .to_string()
-                            })
-                            .into_any(),
-                        })),
-                    quiet(
-                        move || {
-                            if fresh.get() {
-                                "取消"
-                            } else {
-                                "撤销修改"
-                            }
-                            .to_string()
-                        },
-                        Msg::Revert,
-                    ),
-                    primary(
-                        move || if fresh.get() { "创建" } else { "保存" }.to_string(),
-                        Msg::Save,
-                    ),
-                ))
+            dock(raised(
+                row()
+                    .css(css! { gap: theme(space-sm); align-items: center; width: 100%; padding: 0 0 0 theme(space-md); })
+                    .children((
+                        column()
+                            .css(css! { flex-grow: 1; flex-basis: 0; min-width: 0; })
+                            .children(dynamic(ui.form_error, move |error| match error {
+                                Some(error) => typed(
+                                    error.clone(),
+                                    TypeRole::Meta,
+                                    SemanticColorRole::Danger,
+                                ),
+                                None => muted(label("尚未创建", "未保存")),
+                            })),
+                        quiet(label("取消", "撤销修改"), Msg::Revert),
+                        primary(label("创建", "保存"), Msg::Save),
+                    )),
+            ))
         },
     )
-}
-
-fn stack(children: impl IntoView) -> AnyView {
-    column()
-        .css(css! { gap: theme(space-xxl); width: 100%; })
-        .children(children)
-        .into_any()
 }
 
 fn profile(ui: Ui, kind: Kind) -> AnyView {
@@ -253,17 +182,22 @@ fn profile(ui: Ui, kind: Kind) -> AnyView {
 fn entry(ui: Ui) -> AnyView {
     let form = ui.forms.entry();
     let content = form.body();
-    stack((
-        line_field("标题", "词条名称", form.title()),
-        pair(
-            line_field("类型", "地点、组织、物品…", form.entry_type()),
-            field("状态", entry_status(ui)),
+    (
+        group(
+            "属性",
+            (),
+            (
+                text_property("标题", "词条名称", form.title()),
+                text_property("类型", "地点、组织、物品…", form.entry_type()),
+                property("状态", entry_status(ui)),
+                text_property("标签", "用逗号分隔", form.tags()),
+            ),
         ),
-        line_field("标签", "用逗号分隔", form.tags()),
-        area_field("摘要", "一两句话说明它是什么", 68.0, form.summary()),
-        field(
+        passage("摘要", "一两句话说明它是什么", 2, form.summary()),
+        captioned(
             "正文",
-            widget(Card::new().kind(CardKind::Outlined).radius(RadiusTier::Lg))
+            (),
+            widget(Card::new().kind(CardKind::Outlined).radius(RadiusTier::Md))
                 .children(
                     widget(RichTextEditor::new(content.get_untracked()).style(super::filled())).on(
                         move |event: &RichTextEditorEvent| {
@@ -273,9 +207,10 @@ fn entry(ui: Ui) -> AnyView {
                         },
                     ),
                 )
-                .css(css! { width: 100%; height: 320px; }),
+                .css(css! { width: 100%; height: 360px; }),
         ),
-    ))
+    )
+        .into_any()
 }
 
 fn entry_status(ui: Ui) -> impl IntoView {
@@ -302,56 +237,61 @@ fn entry_status(ui: Ui) -> impl IntoView {
 
 fn character(ui: Ui) -> AnyView {
     let form = ui.forms.character();
-    stack((
-        pair(
-            line_field("姓名", "角色姓名", form.name()),
-            line_field("阵营", "所属势力", form.faction()),
+    (
+        group(
+            "属性",
+            (),
+            (
+                text_property("姓名", "角色姓名", form.name()),
+                text_property("阵营", "所属势力", form.faction()),
+                text_property("别名", "用逗号分隔", form.aliases()),
+                text_property("标签", "用逗号分隔", form.tags()),
+            ),
         ),
-        pair(
-            line_field("别名", "用逗号分隔", form.aliases()),
-            line_field("标签", "用逗号分隔", form.tags()),
-        ),
-        area_field("简介", "这个角色是谁", 84.0, form.summary()),
-        area_field("动机", "为什么行动", 68.0, form.motivations()),
-        area_field("目标", "想得到什么", 68.0, form.goals()),
-        area_field("恐惧", "最怕失去什么", 68.0, form.fears()),
-        area_field("外貌", "让人记住的特征", 68.0, form.appearance()),
-    ))
+        passage("简介", "这个角色是谁", 2, form.summary()),
+        passage("动机", "为什么行动", 2, form.motivations()),
+        passage("目标", "想得到什么", 2, form.goals()),
+        passage("恐惧", "最怕失去什么", 2, form.fears()),
+        passage("外貌", "让人记住的特征", 2, form.appearance()),
+    )
+        .into_any()
 }
 
 fn event(ui: Ui) -> AnyView {
     let form = ui.forms.event();
-    stack((
-        line_field("标题", "发生了什么", form.title()),
-        pair(
-            line_field("时间", "例如：北境历 312 年冬", form.time_label()),
-            line_field("地点", "发生在哪里", form.location()),
+    (
+        group(
+            "属性",
+            (),
+            (
+                text_property("标题", "发生了什么", form.title()),
+                text_property("时间", "例如：北境历 312 年冬", form.time_label()),
+                text_property("地点", "发生在哪里", form.location()),
+                text_property("开始", "可选", form.start_label()),
+                text_property("结束", "可选", form.end_label()),
+                number("时间线顺序", "数字越小越早", form.sort_key()),
+                number("重要度", "1 到 5", form.importance()),
+                text_property("标签", "用逗号分隔", form.tags()),
+            ),
         ),
-        pair(
-            line_field("开始", "可选", form.start_label()),
-            line_field("结束", "可选", form.end_label()),
-        ),
-        pair(
-            field(
-                "时间线顺序",
-                number_input()
-                    .label(Some(Arc::from("时间线顺序")))
-                    .model(form.sort_key()),
-            )
-            .hint("数字越小越早"),
-            field(
-                "重要度",
-                number_input()
-                    .label(Some(Arc::from("重要度")))
-                    .model(form.importance()),
-            )
-            .hint("1 到 5"),
-        ),
-        area_field("经过", "事件如何展开", 96.0, form.description()),
-        area_field("结果", "留下了什么影响", 68.0, form.outcome()),
         participants(ui),
-        line_field("标签", "用逗号分隔", form.tags()),
-    ))
+        passage("经过", "事件如何展开", 3, form.description()),
+        passage("结果", "留下了什么影响", 2, form.outcome()),
+    )
+        .into_any()
+}
+
+/// 数值的取值范围写在名称旁的帮助里，行高不变。
+fn number(label: &'static str, range: &'static str, value: impl Writable<f64>) -> impl IntoView {
+    property(
+        label,
+        number_input()
+            .label(Some(Arc::from(label)))
+            .width(Some(LengthSpec::Fill))
+            .model(value),
+    )
+    .hint(Some(Arc::from(range)))
+    .hint_placement(|| Some(nana_ui::shell::HintPlacement::Help))
 }
 
 fn participants(ui: Ui) -> impl IntoView {
@@ -364,494 +304,124 @@ fn participants(ui: Ui) -> impl IntoView {
                 .collect::<Vec<EntityRef>>()
         })
     });
-    let rows = each(
-        entities,
-        |entity| entity.clone(),
-        move |entity| {
-            let name = entity.clone();
-            let (read, write, gone) = (entity.clone(), entity.clone(), entity);
-            row()
-                .css(css! { align-items: center; gap: theme(space-md); width: 100%; })
-                .children((
-                    column()
-                        .css(css! { width: 180px; flex-shrink: 0; })
-                        .children(body(move || {
-                            ui.library
-                                .with(|library| title_of(library, &name))
-                                .unwrap_or_else(|| "已删除的对象".into())
-                        })),
-                    text_input()
-                        .label(Some(Arc::from("参与身份")))
-                        .placeholder("身份，例如：守军统帅")
-                        .width(Some(LengthSpec::Fill))
-                        .value(move || {
-                            list.with(|items| {
-                                items
-                                    .iter()
-                                    .find(|item| item.entity == read)
-                                    .map(|item| item.role.clone())
-                                    .unwrap_or_default()
-                            })
+    let rows = move || {
+        each(
+            entities,
+            |entity| entity.clone(),
+            move |entity| {
+                let name = entity.clone();
+                let (read, write, gone) = (entity.clone(), entity.clone(), entity);
+                let role = text_input()
+                    .label(Some(Arc::from("参与身份")))
+                    .placeholder("身份，例如：守军统帅")
+                    .width(Some(LengthSpec::Fill))
+                    .value(move || {
+                        list.with(|items| {
+                            items
+                                .iter()
+                                .find(|item| item.entity == read)
+                                .map(|item| item.role.clone())
+                                .unwrap_or_default()
                         })
-                        .on(move |event: &TextChanged| {
-                            let value = event.value.to_string();
-                            list.update(|items| {
-                                if let Some(item) =
-                                    items.iter_mut().find(|item| item.entity == write)
-                                {
-                                    item.role = value;
-                                }
-                            });
-                        }),
-                    widget(IconButton::tool(Icons::Close, "移除参与者")).on(move |_: &Activate| {
-                        list.update(|items| items.retain(|item| item.entity != gone));
-                    }),
-                ))
-        },
-    )
-    .gap(6);
-    field(
-        "参与者",
-        column()
-            .css(css! { gap: theme(space-md); width: 100%; })
-            .children((
-                rows,
-                object_picker(
-                    ui,
-                    "添加参与者",
-                    |kind, _| matches!(kind, Kind::Character | Kind::Entry),
-                    || None,
-                )
-                .on(move |event: &SearchDropdownEvent| {
-                    let SearchDropdownEvent::Select(key) = event else {
-                        return;
-                    };
-                    if let Some(entity) = parse_entity(key) {
+                    })
+                    .on(move |event: &TextChanged| {
+                        let value = event.value.to_string();
                         list.update(|items| {
-                            if items.iter().all(|item| item.entity != entity) {
-                                items.push(ParticipantForm {
-                                    entity,
-                                    role: String::new(),
-                                });
+                            if let Some(item) = items.iter_mut().find(|item| item.entity == write) {
+                                item.role = value;
                             }
                         });
-                    }
-                }),
+                    });
+                settings_row(move || {
+                    Arc::<str>::from(
+                        ui.library
+                            .with(|library| title_of(library, &name))
+                            .unwrap_or_else(|| "已删除的对象".into()),
+                    )
+                })
+                .control(
+                    row()
+                        .css(css! { width: 320px; gap: theme(space-xs); align-items: center; })
+                        .children((
+                            column()
+                                .css(css! { flex-grow: 1; flex-basis: 0; min-width: 0; })
+                                .children(role),
+                            widget(nana_ui::runtime::IconButton::tool(
+                                Icons::Close,
+                                "移除参与者",
+                            ))
+                            .on(move |_: &Activate| {
+                                list.update(|items| items.retain(|item| item.entity != gone));
+                            }),
+                        )),
+                )
+            },
+        )
+    };
+    let add = object_picker(
+        ui,
+        "添加参与者…",
+        |kind, _| matches!(kind, Kind::Character | Kind::Entry),
+        || None,
+    )
+    .on(move |event: &SearchDropdownEvent| {
+        let SearchDropdownEvent::Select(key) = event else {
+            return;
+        };
+        if let Some(entity) = parse_entity(key) {
+            list.update(|items| {
+                if items.iter().all(|item| item.entity != entity) {
+                    items.push(ParticipantForm {
+                        entity,
+                        role: String::new(),
+                    });
+                }
+            });
+        }
+    });
+    captioned(
+        move || format!("参与者 {}", entities.with(Vec::len)),
+        (),
+        column()
+            .css(css! { gap: theme(space-sm); width: 100%; })
+            .children((
+                when(
+                    move || entities.with(|items| !items.is_empty()),
+                    move || group_block(rows()),
+                ),
+                add,
             )),
     )
 }
 
 fn axiom(ui: Ui) -> AnyView {
     let form = ui.forms.axiom();
-    stack((
-        pair(
-            line_field("主语", "例如：法术", form.subject()),
-            line_field("谓语", "例如：消耗", form.predicate()),
+    (
+        group(
+            "主张",
+            (),
+            (
+                text_property("主语", "例如：法术", form.subject()),
+                text_property("谓语", "例如：消耗", form.predicate()),
+                text_property("宾语", "例如：施法者的记忆", form.object()),
+            ),
         ),
-        line_field("宾语", "例如：施法者的记忆", form.object()),
-        area_field(
+        passage(
             "自然语言描述",
             "用一句话说清这条规则",
-            84.0,
+            2,
             form.natural_language(),
         ),
-        pair(
-            line_field("适用时间", "留空表示始终成立", form.scope_time()),
-            line_field("适用地点", "留空表示处处成立", form.scope_location()),
+        group(
+            "适用范围",
+            (),
+            (
+                text_property("适用时间", "留空表示始终成立", form.scope_time()),
+                text_property("适用地点", "留空表示处处成立", form.scope_location()),
+                number("确定度", "0 到 1，低于 1 表示传闻或推测", form.certainty()),
+                text_property("标签", "用逗号分隔", form.tags()),
+            ),
         ),
-        pair(
-            field(
-                "确定度",
-                number_input()
-                    .label(Some(Arc::from("确定度")))
-                    .model(form.certainty()),
-            )
-            .hint("0 到 1，低于 1 表示传闻或推测"),
-            line_field("标签", "用逗号分隔", form.tags()),
-        ),
-    ))
-}
-
-// ---- 关系 ----
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct LinkRow {
-    relation: Option<String>,
-    other: EntityRef,
-    title: String,
-    label: String,
-    note: String,
-}
-
-/// 当前对象的显式关系，加上事件参与关系；后者在事件档案里编辑。
-fn links(ui: Ui, current: &EntityRef) -> Vec<LinkRow> {
-    ui.library.with(|library| {
-        let title =
-            |entity: &EntityRef| title_of(library, entity).unwrap_or_else(|| "已删除的对象".into());
-        let mut rows: Vec<LinkRow> = library
-            .relations
-            .iter()
-            .filter_map(|relation| {
-                let (other, arrow) = if relation.source == *current {
-                    (&relation.target, "→")
-                } else if relation.target == *current {
-                    (&relation.source, "←")
-                } else {
-                    return None;
-                };
-                let arrow = if relation.directed { arrow } else { "—" };
-                Some(LinkRow {
-                    relation: Some(relation.id.clone()),
-                    other: other.clone(),
-                    title: title(other),
-                    label: format!("{} {arrow}", relation.relation_type),
-                    note: relation.description.clone(),
-                })
-            })
-            .collect();
-        for item in &library.participants {
-            let who = EntityRef {
-                entity_type: item.entity_type.clone(),
-                entity_id: item.entity_id.clone(),
-            };
-            let event = Kind::Event.entity(&item.event_id);
-            let (other, label) = if who == *current {
-                (event, "参与 →")
-            } else if event == *current {
-                (who, "参与者 ←")
-            } else {
-                continue;
-            };
-            rows.push(LinkRow {
-                relation: None,
-                title: title(&other),
-                other,
-                label: label.into(),
-                note: item.role.clone(),
-            });
-        }
-        rows
-    })
-}
-
-fn relations(ui: Ui) -> impl IntoView {
-    let current = computed(move || {
-        ui.selection
-            .with(|selection| selection.as_ref().and_then(Selection::entity).cloned())
-    });
-    let rows = computed(move || {
-        current
-            .get()
-            .map(|current| links(ui, &current))
-            .unwrap_or_default()
-    });
-    let list = each(
-        rows,
-        |row: &LinkRow| row.clone(),
-        |link| {
-            let edit = link.relation.clone().map(|id| {
-                (
-                    tool(Icons::More, "编辑关系", Msg::EditRelation(Some(id.clone()))),
-                    tool(Icons::Close, "删除关系", Msg::DeleteRelation(id)),
-                )
-            });
-            list_item(link.title)
-                .note(link.note)
-                .leading(lead(muted(link.label)))
-                .trailing(row().css(css! { gap: theme(space-xxs); }).children(edit))
-                .on_cx(send::<_, Activate>(Msg::Open(link.other)))
-        },
     )
-    .gap(2);
-    column()
-        .css(css! { gap: theme(space-xxxl); width: 100%; })
-        .children((
-            row()
-                .css(css! { align-items: center; justify-content: space-between; width: 100%; })
-                .children((
-                    section(move || format!("关系 {}", rows.with(Vec::len))),
-                    action("添加关系", Msg::EditRelation(None))
-                        .visible(move || !ui.relation_open.get()),
-                )),
-            when(
-                move || ui.relation_open.get(),
-                move || relation_form(ui, current),
-            ),
-            when(
-                move || rows.with(Vec::is_empty) && !ui.relation_open.get(),
-                || muted("还没有关系。把它和其他对象连起来，图谱和审计才能发挥作用。"),
-            ),
-            list,
-            suggestions(ui),
-        ))
-}
-
-fn relation_form(
-    ui: Ui,
-    current: nana_ui::runtime::view::Computed<Option<EntityRef>>,
-) -> impl IntoView {
-    let form = ui.relation;
-    let presets: Vec<_> = relation_type_presets()
-        .into_iter()
-        .map(|preset| {
-            let (value, label) = (preset.to_string(), preset.to_string());
-            chip(Arc::<str>::from(label.as_str()))
-                .selected(move || form.relation_type().with(|current| *current == label))
-                .on(move |_: &Activate| form.relation_type().set(value.clone()))
-        })
-        .collect();
-    let direction = move |label: &'static str, outgoing: bool| {
-        segmented_option(label)
-            .selected(move || form.outgoing().get() == outgoing)
-            .on_select(move || form.outgoing().set(outgoing))
-    };
-    super::card(
-        column()
-            .css(css! { gap: theme(space-xl); width: 100%; })
-            .children((
-                field(
-                    "关联对象",
-                    object_picker(
-                        ui,
-                        "选择对象",
-                        move |_, key| {
-                            current.with(|current| {
-                                current.as_ref().map(entity_key).as_deref() != Some(key)
-                            })
-                        },
-                        move || {
-                            form.other()
-                                .with(|other| other.as_ref().map(entity_key).map(Into::into))
-                        },
-                    )
-                    .on(move |event: &SearchDropdownEvent| {
-                        if let SearchDropdownEvent::Select(key) = event {
-                            form.other().set(parse_entity(key));
-                        }
-                    }),
-                ),
-                line_field("关系类型", "例如：师徒、敌对、位于", form.relation_type()),
-                row()
-                    .css(css! { gap: theme(space-sm); flex-wrap: wrap; width: 100%; })
-                    .children(presets),
-                line_field("描述", "可选，说明这段关系", form.description()),
-                row()
-                    .css(css! { gap: theme(space-xxxl); align-items: center; width: 100%; })
-                    .children((
-                        switch("有方向").model(form.directed()),
-                        segmented()
-                            .label(Some(Arc::from("方向")))
-                            .children((
-                                direction("由此指向对方", true),
-                                direction("由对方指向此", false),
-                            ))
-                            .visible(move || form.directed().get()),
-                    )),
-                row()
-                    .css(css! { gap: theme(space-md); justify-content: flex-end; width: 100%; })
-                    .children((
-                        quiet("取消", Msg::CloseRelation),
-                        primary("保存关系", Msg::SaveRelation),
-                    )),
-            )),
-    )
-}
-
-fn suggestions(ui: Ui) -> impl IntoView {
-    let items = computed(move || {
-        ui.suggestions.with(|items| {
-            items
-                .iter()
-                .enumerate()
-                .map(|(index, item)| {
-                    let title = |entity: &EntityRef| {
-                        ui.library
-                            .with(|library| title_of(library, entity))
-                            .unwrap_or_default()
-                    };
-                    (
-                        index,
-                        format!(
-                            "{} {} {}",
-                            title(&item.source),
-                            item.relation_type,
-                            title(&item.target)
-                        ),
-                        item.reason.clone(),
-                    )
-                })
-                .collect::<Vec<_>>()
-        })
-    });
-    when(
-        move || items.with(|items| !items.is_empty()),
-        move || {
-            column()
-                .css(css! { gap: theme(space-sm); width: 100%; })
-                .children((
-                    section("可能的关系"),
-                    group_block(each(
-                        items,
-                        |item| item.clone(),
-                        |(index, title, reason)| {
-                            settings_row(Arc::<str>::from(title))
-                                .hint(Some(Arc::from(reason)))
-                                .divided(true)
-                                .control(action("采纳", Msg::AcceptSuggestion(index)))
-                        },
-                    )),
-                ))
-        },
-    )
-}
-
-// ---- 成长 ----
-
-fn growth(ui: Ui) -> impl IntoView {
-    let id = computed(move || {
-        ui.selection.with(|selection| {
-            selection
-                .as_ref()
-                .and_then(Selection::entity)
-                .map(|entity| entity.entity_id.clone())
-        })
-    });
-    let state = computed(move || {
-        let id = id.get().unwrap_or_default();
-        ui.library.with(|library| {
-            library
-                .growth
-                .states
-                .get(&id)
-                .map(|state| {
-                    state
-                        .values
-                        .iter()
-                        .map(|(name, value)| (name.clone(), signed(*value)))
-                        .collect::<Vec<(String, String)>>()
-                })
-                .unwrap_or_default()
-        })
-    });
-    let records = computed(move || {
-        let id = id.get().unwrap_or_default();
-        ui.library.with(|library| {
-            library
-                .growth
-                .records
-                .iter()
-                .filter(|record| record.character_id == id)
-                .cloned()
-                .collect::<Vec<CharacterTraitDeltaRecord>>()
-        })
-    });
-    column()
-        .css(css! { gap: theme(space-xxxl); width: 100%; })
-        .children((
-            section("当前特质"),
-            when(
-                move || state.with(Vec::is_empty),
-                || muted("还没有特质变化。记录事件如何改变角色，这里会累计出当前状态。"),
-            ),
-            when(
-                move || state.with(|items| !items.is_empty()),
-                move || {
-                    group_block(each(
-                        state,
-                        |item| item.clone(),
-                        |(name, value)| {
-                            settings_row(Arc::<str>::from(name))
-                                .divided(true)
-                                .control(body(value))
-                        },
-                    ))
-                },
-            ),
-            trait_form(ui),
-            when(
-                move || records.with(|items| !items.is_empty()),
-                || section("变化记录"),
-            ),
-            each(
-                records,
-                |record| (record.id.clone(), record.updated_at.clone()),
-                move |record| {
-                    let event = Kind::Event.entity(&record.source_event_id);
-                    let source = event.clone();
-                    list_item(move || {
-                        ui.library
-                            .with(|library| title_of(library, &source))
-                            .unwrap_or_else(|| "已删除的事件".into())
-                    })
-                    .note(record.reason)
-                    .leading(lead(body(format!(
-                        "{} {}",
-                        record.trait_name,
-                        signed(record.delta)
-                    ))))
-                    .trailing(tool(
-                        Icons::Close,
-                        "删除成长记录",
-                        Msg::DeleteTrait(record.id),
-                    ))
-                    .on_cx(send::<_, Activate>(Msg::Open(event)))
-                },
-            )
-            .gap(2),
-        ))
-}
-
-fn trait_form(ui: Ui) -> impl IntoView {
-    let form = ui.trait_form;
-    let chosen = move || {
-        form.event_id().with(|id| {
-            id.as_ref()
-                .map(|id| entity_key(&Kind::Event.entity(id)).into())
-        })
-    };
-    super::card(
-        column()
-            .css(css! { gap: theme(space-xl); width: 100%; })
-            .children((
-                pair(
-                    line_field("特质", "例如：勇气", form.trait_name()),
-                    field(
-                        "变化",
-                        number_input()
-                            .label(Some(Arc::from("变化")))
-                            .model(form.delta()),
-                    ),
-                ),
-                field(
-                    "起因事件",
-                    object_picker(ui, "选择事件", |kind, _| kind == Kind::Event, chosen).on(
-                        move |event: &SearchDropdownEvent| {
-                            if let SearchDropdownEvent::Select(key) = event {
-                                form.event_id()
-                                    .set(parse_entity(key).map(|entity| entity.entity_id));
-                            }
-                        },
-                    ),
-                ),
-                line_field("原因", "这件事怎样改变了角色", form.reason()),
-                row()
-                    .css(css! { justify-content: flex-end; width: 100%; })
-                    .children(action("记录变化", Msg::SaveTrait)),
-            )),
-    )
-}
-
-fn tool(icon: Icon, label: impl Into<Arc<str>>, message: Msg) -> impl IntoView {
-    widget(IconButton::tool(icon, label)).on_cx(send::<_, Activate>(message))
-}
-
-/// 列表行开头的定宽说明，让各行标题对齐。
-fn lead(content: impl IntoView) -> impl IntoView {
-    column()
-        .css(css! { width: 112px; flex-shrink: 0; })
-        .children(content)
-}
-
-fn signed(value: f32) -> String {
-    format!("{:+}", (value * 100.0).round() / 100.0)
+        .into_any()
 }

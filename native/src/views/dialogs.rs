@@ -3,14 +3,14 @@ use std::sync::Arc;
 use nana_ui::{
     css,
     runtime::{
-        view::{button, column, row, text_input, widget, El, EntityRef, IntoView, StorePath},
+        view::{button, column, text_input, widget, EntityRef, IntoView, StorePath},
         Activate, ConfirmDialog, Dialog, DialogToggled, LengthSpec, OverlayHost, PositionSpec,
-        Stack, TextSubmitted,
+        TextSubmitted,
     },
     ButtonKind,
 };
 
-use super::{action, area_field, field, muted, primary, Msg};
+use super::{action, area_field, buttons, field, muted, primary, Msg};
 use crate::{
     forms::ProjectFormStoreFields,
     message::LeaveChoice,
@@ -52,7 +52,7 @@ fn project(ui: Ui) -> impl IntoView {
                             .width(Some(LengthSpec::Fill))
                             .on_cx(send::<_, TextSubmitted>(Msg::SaveProject)),
                     ),
-                    area_field("简介", "这个世界讲什么", 84.0, form.description()),
+                    area_field("简介", "这个世界讲什么", 3, form.description()),
                 )),
         )
         .footer(buttons().children((
@@ -69,10 +69,6 @@ fn project(ui: Ui) -> impl IntoView {
                 Msg::SaveProject,
             ),
         )))
-}
-
-fn buttons() -> El<Stack> {
-    row().css(css! { gap: theme(space-md); width: 100%; justify-content: flex-end; })
 }
 
 fn leaving(ui: Ui) -> impl IntoView {

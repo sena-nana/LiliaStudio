@@ -1,14 +1,17 @@
+//! 时间线：事件按顺序从早到晚排列，可按参与角色筛选。
+
 use std::sync::Arc;
 
 use nana_ui::{
-    css,
+    css, icons_tabler as tabler,
     runtime::{
         view::{column, computed, each, empty_state, row, when, widget, IntoView},
-        Activate, Icons, InteractiveCard, SelectOption,
+        Activate, InteractiveCard, SelectOption,
     },
+    theme::space,
 };
 
-use super::{action, body, choice, muted, page_header, scroll, section, Msg};
+use super::{body, choice, muted, page_column, page_title, primary, section, Msg};
 use crate::ui::{entity_key, send, title_of, Kind, Ui};
 use ameya_core::domain::relation::EntityRef;
 
@@ -36,37 +39,45 @@ pub fn page(ui: Ui) -> impl IntoView {
         })
     });
     let moments = computed(move || moments(ui));
+    let none = move || ui.library.with(|library| library.events.is_empty());
     column().css(css! { width: 100%; height: 100%; }).children((
-        page_header(
-            "时间线",
-            row()
-                .css(css! { gap: theme(space-md); align-items: center; })
-                .children((
-                    choice("参与角色", who, ui.timeline_who),
-                    action("新建事件", Msg::New(Kind::Event)),
-                )),
-        ),
+        when(none, || {
+            super::centered(
+                empty_state("时间线上还没有事件")
+                    .message(Some(Arc::from("事件按「时间线顺序」从早到晚排在这里。")))
+                    .icon(tabler::TIMELINE)
+                    .action(primary("新建事件", Msg::New(Kind::Event))),
+            )
+        }),
         when(
-            move || moments.with(Vec::is_empty),
+            move || !none(),
             move || {
-                super::centered(
-                    empty_state("时间线上还没有事件")
-                        .message(Some(Arc::from(
-                            "新建事件后会按「时间线顺序」从早到晚排列；也可以放宽角色筛选。",
-                        )))
-                        .icon(Icons::Activity),
-                )
+                page_column((
+                    page_title(
+                        "时间线",
+                        (
+                            column().css(css! { width: 180px; }).children(choice(
+                                "参与角色",
+                                who,
+                                ui.timeline_who,
+                            )),
+                            primary("新建事件", Msg::New(Kind::Event)),
+                        ),
+                    ),
+                    when(
+                        move || moments.with(Vec::is_empty),
+                        || muted("这个角色没有参与任何事件。"),
+                    ),
+                    each(moments, Moment::clone, entry).gap(space::XS),
+                ))
             },
-        ),
-        scroll(
-            column()
-                .css(css! { padding: theme(space-xxxl) theme(space-page) theme(space-page) theme(space-page); width: 100%; max-width: 860px; })
-                .children(each(moments, |moment| moment.clone(), card).gap(4)),
-        ),
+        )
+        .grow(),
     ))
 }
 
-fn card(moment: Moment) -> impl IntoView {
+/// 时间写在左侧定宽的一列，事件整行可点开。
+fn entry(moment: Moment) -> impl IntoView {
     let details = [moment.place, moment.people]
         .into_iter()
         .filter(|part| !part.is_empty())
@@ -74,19 +85,21 @@ fn card(moment: Moment) -> impl IntoView {
         .join(" · ");
     let details = (!details.is_empty()).then(|| muted(details));
     let outcome = (!moment.outcome.is_empty()).then(|| body(moment.outcome));
-    row().css(css! { gap: theme(space-xxxl); width: 100%; align-items: stretch; }).children((
-        column()
-            .css(css! { width: 132px; flex-shrink: 0; padding-top: 13px; align-items: flex-end; })
-            .children(muted(moment.time)),
-        widget(InteractiveCard::new())
-            .css(css! { flex-grow: 1; flex-basis: 0; min-width: 0; padding: theme(space-lg) theme(space-xxl); })
-            .on_cx(send::<_, Activate>(Msg::Open(Kind::Event.entity(&moment.id))))
-            .children(
-                column()
-                    .css(css! { width: 100%; gap: theme(space-xs); align-items: flex-start; })
-                    .children((section(moment.title), details, outcome)),
-            ),
-    ))
+    widget(InteractiveCard::new())
+        .css(css! { width: 100%; border-width: 0; padding: theme(space-lg) theme(space-xl); })
+        .on_cx(send::<_, Activate>(Msg::Open(Kind::Event.entity(&moment.id))))
+        .children(
+            row()
+                .css(css! { gap: theme(space-page); width: 100%; align-items: flex-start; })
+                .children((
+                    column()
+                        .css(css! { width: 128px; flex-shrink: 0; })
+                        .children(muted(moment.time)),
+                    column()
+                        .css(css! { flex-grow: 1; flex-basis: 0; min-width: 0; gap: theme(space-xs); align-items: flex-start; })
+                        .children((section(moment.title), details, outcome)),
+                )),
+        )
 }
 
 fn moments(ui: Ui) -> Vec<Moment> {

@@ -24,6 +24,7 @@ use ameya_core::{
     studio::{Preferences, Studio, ThemePreference},
 };
 use nana_ui::{
+    core::TITLE_BAR_HEIGHT,
     notices::{Notice, NoticeCenter, NoticeHost, NoticePlacement, NoticeSource},
     platform::{host::WindowCommand, SystemAppearance, WindowEvent, WindowId},
     runtime::{
@@ -34,6 +35,8 @@ use nana_ui::{
         KeyContext, KeyModifiers, Keymap, KeymapState, OverlayHost, PanelInsets, PopoverAlignment,
         StableNodeId, Task, ToastTone, Workspace, WorkspaceMutation, CONTEXT_MODAL,
     },
+    theme::space,
+    widgets::{Breadcrumb, BreadcrumbItem, BreadcrumbTone},
     ApplicationState, ApplicationWindow, CompiledTheme, FileDialogKind, FileDialogRequest,
     FileFilter, InputPayload, RegionId, RoutedInput, RuntimeProgramContext, RuntimeProgramUpdate,
     ThemeAppearance,
@@ -44,12 +47,12 @@ use crate::{
         FormsStoreFields, ProjectForm, ProviderForm, ProvidersForm, RelationForm, TemplateForm,
         TraitForm,
     },
-    message::{LeaveChoice, Msg},
+    message::{Confirmation, LeaveChoice, Msg},
     palette,
     runner::JobRunner,
     ui::{
-        objects, parse_entity, title_of, Area, AssistantTab, DetailTab, Editor, Kind,
-        ProviderCheck, Selection, SettingsPage, Ui,
+        objects, parse_entity, title_of, Area, AssistantTab, Editor, Kind, Panel, ProviderCheck,
+        Selection, SettingsPage, Ui,
     },
     views,
 };
@@ -77,6 +80,8 @@ pub struct AmeyaApp<S> {
     palette: Option<Palette>,
     leaving: Option<Msg>,
     confirming: Option<Msg>,
+    /// 进入设置前所在的页面，「返回」回到那里。
+    before_settings: Area,
     system_dark: bool,
     poll_at: Option<Instant>,
     serial: u64,
@@ -93,6 +98,7 @@ struct Backend {
 struct Surface {
     shell: Entity<DesktopShell>,
     overlay: Entity<OverlayHost>,
+    breadcrumb: Entity<Breadcrumb>,
     notices: NoticeHost<(), Msg>,
 }
 
@@ -227,12 +233,7 @@ impl<S: StudioSource> AmeyaApp<S> {
         self.ui.form_error.set(None);
         self.ui.relation_open.set(false);
         self.ui.trait_form.set(TraitForm::default());
-        let growth = self.ui.detail_tab.get_untracked() == DetailTab::Growth;
-        if selection.as_ref().and_then(Selection::entity).is_none()
-            || (growth && editor.is_none_or(|editor| editor.kind != Kind::Character))
-        {
-            self.ui.detail_tab.set(DetailTab::Profile);
-        }
+        self.ui.trait_open.set(false);
         self.ui.selection.set(selection);
         self.ui.editor.set(editor);
         self.load_suggestions();
@@ -427,7 +428,7 @@ impl<S: StudioSource> AmeyaApp<S> {
                 delta: form.delta as f32,
                 reason: form.reason,
             })?;
-        self.ui.trait_form.set(TraitForm::default());
+        self.ui.trait_open.set(false);
         self.load_library()
     }
 
@@ -443,7 +444,11 @@ impl<S: StudioSource> AmeyaApp<S> {
             Some(job) => studio.job_logs(&job)?,
             None => Vec::new(),
         };
-        let watching = self.ui.area.get_untracked() == Area::Assistant;
+        let watching = match self.ui.area.get_untracked() {
+            Area::Assistant => true,
+            Area::Library => self.ui.panel.get_untracked() == Some(Panel::Assistant),
+            _ => false,
+        };
         let finished = self.ui.jobs.with(|old| newly_finished(old, &jobs));
         self.poll_at = jobs
             .iter()
@@ -506,13 +511,18 @@ impl<S: StudioSource> AmeyaApp<S> {
             return Err("请先写下问题".into());
         }
         let chosen = |value: Option<Arc<str>>| value.filter(|value| !value.is_empty());
+        // 在对象旁边提问时，问题总是围绕这个对象。
+        let target = if self.ui.area.get_untracked() == Area::Library {
+            self.ui.current()
+        } else {
+            chosen(self.ui.ask_target.get_untracked()).and_then(|key| parse_entity(&key))
+        };
         self.submit(
             self.chosen_provider()?,
             JobInput::AgentChat {
                 question,
                 template_id: chosen(self.ui.template_id.get_untracked()).map(|id| id.to_string()),
-                target: chosen(self.ui.ask_target.get_untracked())
-                    .and_then(|key| parse_entity(&key)),
+                target,
             },
         )?;
         self.ui.question.set(String::new());
@@ -560,6 +570,10 @@ impl<S: StudioSource> AmeyaApp<S> {
     // ---- 设置 ----
 
     fn open_settings(&mut self, page: SettingsPage) -> Result<(), String> {
+        let area = self.ui.area.get_untracked();
+        if area != Area::Settings {
+            self.before_settings = area;
+        }
         self.ui.area.set(Area::Settings);
         self.ui.settings_page.set(page);
         match page {
@@ -624,7 +638,6 @@ impl<S: StudioSource> AmeyaApp<S> {
                     .map(|kind| kind.slug().into());
             }
         });
-        self.notify(format!("已保存 {}", kind.label()), ToastTone::Success);
         Ok(())
     }
 
@@ -663,7 +676,9 @@ impl<S: StudioSource> AmeyaApp<S> {
                     built_in: template.built_in,
                 })
         });
-        self.ui.template.set(form.unwrap_or_default());
+        let form = form.unwrap_or_default();
+        self.ui.saved_template.set(form.clone());
+        self.ui.template.set(form);
     }
 
     fn save_template(&mut self) -> Result<(), String> {
@@ -677,7 +692,6 @@ impl<S: StudioSource> AmeyaApp<S> {
         })?;
         self.ui.templates.set(studio.prompt_templates()?);
         self.select_template(Some(&saved.id));
-        self.notify("模板已保存", ToastTone::Success);
         Ok(())
     }
 
@@ -792,7 +806,13 @@ impl<S: StudioSource> AmeyaApp<S> {
             self.ui.leaving.set(true);
             return;
         }
-        if let Some(confirmation) = message.confirmation() {
+        let discards = message.leaves_template() && self.ui.template_dirty();
+        let confirmation = if discards {
+            Some(Confirmation::DISCARD_TEMPLATE)
+        } else {
+            message.confirmation()
+        };
+        if let Some(confirmation) = confirmation {
             self.ui.confirmation.set(Some(confirmation));
             self.ui.confirming.set(true);
             self.confirming = Some(message);
@@ -839,6 +859,19 @@ impl<S: StudioSource> AmeyaApp<S> {
                     self.edit(None);
                 }
             }
+            Msg::ToggleKind(kind) => self.ui.collapsed.update(|kinds| {
+                match kinds.iter().position(|item| *item == kind) {
+                    Some(index) => {
+                        kinds.remove(index);
+                    }
+                    None => kinds.push(kind),
+                }
+            }),
+            Msg::TogglePanel(panel) => self
+                .ui
+                .panel
+                .update(|open| *open = (*open != Some(panel)).then_some(panel)),
+            Msg::ClosePanel => self.close_panel(),
             Msg::ToggleSidebar => self
                 .toggle_sidebar(cx)
                 .map_err(|error| format!("侧栏切换失败：{error}"))?,
@@ -857,9 +890,7 @@ impl<S: StudioSource> AmeyaApp<S> {
                     .with(|selection| matches!(selection, Some(Selection::New(_))));
                 if new || self.ui.dirty() {
                     // 校验错误显示在保存按钮旁，不重复弹通知。
-                    if self.save().is_ok() {
-                        self.notify("已保存", ToastTone::Success);
-                    } else if self.ui.form_error.with(Option::is_none) {
+                    if self.save().is_err() && self.ui.form_error.with(Option::is_none) {
                         return Err("保存后刷新数据失败，请重新打开项目".into());
                     }
                 }
@@ -993,6 +1024,10 @@ impl<S: StudioSource> AmeyaApp<S> {
                 self.load_suggestions();
             }
             Msg::AcceptSuggestion(index) => self.accept_suggestion(index)?,
+            Msg::EditTrait(open) => {
+                self.ui.trait_form.set(TraitForm::default());
+                self.ui.trait_open.set(open);
+            }
             Msg::SaveTrait => self.save_trait()?,
             Msg::DeleteTrait(id) => {
                 self.studio()?.delete_trait_delta(&id)?;
@@ -1000,6 +1035,12 @@ impl<S: StudioSource> AmeyaApp<S> {
             }
 
             Msg::Ask => self.ask()?,
+            Msg::AskAbout(entity)
+                if self.ui.area.get_untracked() == Area::Library
+                    && self.ui.current().as_ref() == Some(&entity) =>
+            {
+                self.ui.panel.set(Some(Panel::Assistant));
+            }
             Msg::AskAbout(entity) => {
                 self.ui
                     .ask_target
@@ -1032,15 +1073,20 @@ impl<S: StudioSource> AmeyaApp<S> {
             Msg::SaveAnswer(id) => self.save_answer(&id)?,
 
             Msg::OpenSettings(page) => self.open_settings(page)?,
+            Msg::LeaveSettings => self.ui.area.set(self.before_settings),
             Msg::SaveProvider(kind) => self.save_provider(kind, false)?,
             Msg::ClearProviderKey(kind) => self.save_provider(kind, true)?,
             Msg::TestProvider(kind) => self.test_provider(kind, context)?,
             Msg::ProviderTested(kind, result) => self.set_check(kind, ProviderCheck::Done(result)),
             Msg::SelectTemplate(id) => self.select_template(Some(&id)),
-            Msg::NewTemplate => self.ui.template.set(TemplateForm {
-                name: "新模板".into(),
-                ..TemplateForm::default()
-            }),
+            Msg::NewTemplate => {
+                let form = TemplateForm {
+                    name: "新模板".into(),
+                    ..TemplateForm::default()
+                };
+                self.ui.saved_template.set(form.clone());
+                self.ui.template.set(form);
+            }
             Msg::CopyTemplate => {
                 if let Some(id) = self.ui.template.get_untracked().id {
                     let studio = self.studio()?;
@@ -1136,6 +1182,71 @@ impl<S: StudioSource> AmeyaApp<S> {
         Ok(())
     }
 
+    fn close_panel(&self) {
+        match self.ui.area.get_untracked() {
+            Area::Library => self.ui.panel.set(None),
+            Area::Graph => {
+                self.ui.graph_focus.set(None);
+                self.ui.graph_nearby.set(false);
+            }
+            Area::Assistant => self.ui.job_id.set(None),
+            Area::Settings => self.select_template(None),
+            Area::Timeline | Area::Audit => {}
+        }
+    }
+
+    /// 标题栏路径和右侧面板的开合跟随界面状态。
+    fn sync_shell(&self, cx: &mut AppContext) -> Result<(), FrameworkError> {
+        let Some(surface) = &self.surface else {
+            return Ok(());
+        };
+        let path = views::path(self.ui);
+        let last = path.len().saturating_sub(1);
+        let items = path
+            .into_iter()
+            .enumerate()
+            .map(|(index, step)| {
+                BreadcrumbItem::new(step.label)
+                    .tone(if index == last {
+                        BreadcrumbTone::Current
+                    } else {
+                        BreadcrumbTone::Parent
+                    })
+                    .interactive(step.target.is_some())
+            })
+            .collect();
+        Breadcrumb::set_items(cx, surface.breadcrumb, items)?;
+
+        let Some(workspace) = cx.read(surface.shell, |shell| shell.workspace)? else {
+            return Ok(());
+        };
+        let workspace = Entity::<Workspace>::from_stable_id(workspace);
+        let open = self.ui.docked().is_some();
+        let shown = cx.read(workspace, |view| {
+            view.model
+                .layout()
+                .region(&RegionId::Inspector)
+                .is_some_and(|region| !region.hidden_value())
+        })?;
+        if shown != open {
+            let now = self.started.elapsed();
+            cx.update_component(workspace, |view, _| {
+                view.apply(
+                    WorkspaceMutation::SetRegionVisible(RegionId::Inspector, open),
+                    now,
+                );
+            })?;
+        }
+        Ok(())
+    }
+
+    fn sync(&mut self, cx: &mut AppContext, context: &Context) {
+        if let Err(error) = self.sync_shell(cx) {
+            self.notify(format!("界面更新失败：{error}"), ToastTone::Danger);
+        }
+        self.sync_notices(cx, context);
+    }
+
     fn toggle_sidebar(&self, cx: &mut AppContext) -> Result<(), FrameworkError> {
         let Some(surface) = &self.surface else {
             return Ok(());
@@ -1145,8 +1256,7 @@ impl<S: StudioSource> AmeyaApp<S> {
         };
         let now = self.started.elapsed();
         cx.update_component(Entity::<Workspace>::from_stable_id(workspace), |view, _| {
-            view.model
-                .update(WorkspaceMutation::ToggleRegion(RegionId::Resources), now);
+            view.apply(WorkspaceMutation::ToggleRegion(RegionId::Resources), now);
         })?;
         Ok(())
     }
@@ -1164,14 +1274,13 @@ impl<S: StudioSource> AmeyaApp<S> {
                 width,
                 height,
                 NoticePlacement {
-                    align: PopoverAlignment::End,
-                    max_width: 340.0,
+                    align: PopoverAlignment::Center,
+                    max_width: 420.0,
                     insets: PanelInsets {
-                        top: 48.0,
-                        right: 16.0,
-                        // 让开详情底部的保存栏。
-                        bottom: 64.0,
-                        left: 16.0,
+                        top: TITLE_BAR_HEIGHT + space::MD,
+                        right: space::XXXL,
+                        bottom: space::XXXL,
+                        left: space::XXXL,
                     },
                     max_height: (height * 0.6).max(120.0),
                 },
@@ -1209,6 +1318,7 @@ impl<S: StudioSource> ApplicationState for AmeyaApp<S> {
             palette: None,
             leaving: None,
             confirming: None,
+            before_settings: Area::Library,
             system_dark: context.system_appearance() == Some(SystemAppearance::Dark),
             poll_at: None,
             serial: 0,
@@ -1242,18 +1352,19 @@ impl<S: StudioSource> ApplicationState for AmeyaApp<S> {
         let document = window.document.document();
         let cx = window.document.context_mut();
         let ui = self.ui;
-        let dispatch = context.clone();
-        let (_, (shell, overlay, status)) = cx.mount_view_root(document, move || {
-            let refs = views::Refs::new();
-            with_refs(
-                views::shell(ui, refs, dispatch),
-                (refs.shell, refs.overlay, refs.status),
-            )
-        })?;
+        let (_, (shell, overlay, breadcrumb, status)) =
+            cx.mount_view_root(document, move || {
+                let refs = views::Refs::new();
+                with_refs(
+                    views::shell(ui, refs),
+                    (refs.shell, refs.overlay, refs.breadcrumb, refs.status),
+                )
+            })?;
         let status: StableNodeId = status.stable_id();
         self.surface = Some(Surface {
             shell,
             overlay,
+            breadcrumb,
             notices: NoticeHost::mount(cx, document, status, NOTICE_LAYER)?,
         });
         for (action, _, _, message) in shortcuts() {
@@ -1277,7 +1388,7 @@ impl<S: StudioSource> ApplicationState for AmeyaApp<S> {
         if let Some(window) = windows.get_mut(&id) {
             let cx = window.document.context_mut();
             self.handle(message, cx, context, &mut update);
-            self.sync_notices(cx, context);
+            self.sync(cx, context);
         }
         update
     }
@@ -1382,7 +1493,7 @@ impl<S: StudioSource> ApplicationState for AmeyaApp<S> {
     }
 
     fn prepare(&mut self, window: &mut ApplicationWindow, context: &Context) {
-        self.sync_notices(window.document.context_mut(), context);
+        self.sync(window.document.context_mut(), context);
     }
 }
 

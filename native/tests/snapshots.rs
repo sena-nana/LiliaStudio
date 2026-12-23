@@ -16,6 +16,7 @@ fn shot(bench: &mut Bench, theme: &str, name: &str) {
 fn library(theme: ThemePreference, tag: &str) {
     let mut bench = Bench::with_ai(theme);
     bench.click("角色");
+    shot(&mut bench, tag, "collection");
     bench.click("艾琳");
     shot(&mut bench, tag, "character");
     bench.click("关系");
@@ -23,13 +24,15 @@ fn library(theme: ThemePreference, tag: &str) {
     bench.click("添加关系");
     shot(&mut bench, tag, "relation-form");
     bench.click("成长");
+    bench.click("添加变化");
     shot(&mut bench, tag, "growth");
-    bench.click("词条");
+    bench.click("问助手");
+    shot(&mut bench, tag, "beside");
     bench.click("月光金属");
     bench.click("关系");
     shot(&mut bench, tag, "suggestions");
+    bench.click("关闭面板");
     bench.click("北方城墙");
-    bench.click("档案");
     bench.fill("标题", "北方长城");
     shot(&mut bench, tag, "entry");
     bench.click("事件");
@@ -37,6 +40,9 @@ fn library(theme: ThemePreference, tag: &str) {
     bench.click("放弃修改");
     bench.click("饥荒之夜");
     shot(&mut bench, tag, "event");
+    bench.click("规则");
+    bench.click("新建规则");
+    shot(&mut bench, tag, "axiom");
     bench.press("k", true);
     bench.type_text("城墙");
     shot(&mut bench, tag, "palette");
@@ -53,18 +59,24 @@ fn areas(theme: ThemePreference, tag: &str) {
     bench.click("编辑当前项目…");
     shot(&mut bench, tag, "project-dialog");
     bench.click("取消");
+    bench.click("罗恩");
+    bench.click("更多操作");
+    bench.click("在图谱中查看");
+    shot(&mut bench, tag, "graph-node");
     bench.press("5", true);
+    shot(&mut bench, tag, "assistant-empty");
     bench.fill("问题", "罗恩会信任北境吗？");
     bench.click("发送");
     bench.wait("回答完成", |bench| bench.sees("存为词条"));
     shot(&mut bench, tag, "assistant");
     bench.click("任务记录");
+    bench.click("罗恩会信任北境吗？");
     shot(&mut bench, tag, "jobs");
     bench.click("推演");
     shot(&mut bench, tag, "simulation");
     bench.click("设置");
-    shot(&mut bench, tag, "settings-providers");
     for (page, name) in [
+        ("AI 服务", "providers"),
         ("提示词模板", "prompts"),
         ("向量索引", "index"),
         ("数据", "data"),

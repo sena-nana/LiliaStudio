@@ -147,6 +147,7 @@ fn closing_the_window_with_unsaved_changes_asks_first() {
 fn deleting_can_be_undone_from_the_notice() {
     let mut bench = Bench::sample();
     bench.click("北方城墙");
+    bench.click("更多操作");
     bench.click("删除");
     assert!(bench
         .stored()

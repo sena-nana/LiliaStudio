@@ -1,45 +1,58 @@
-//! 视图层：只读界面信号并发出消息，不直接访问业务数据。
+//! 视图层：只读界面信号并发出消息，不直接访问业务数据。版式规则见仓库根目录的 DESIGN.md。
 
 mod assistant;
 mod audit;
 mod dialogs;
 mod graph;
+mod growth;
 mod library;
+mod panel;
+mod relations;
 mod settings;
 mod sidebar;
 mod timeline;
+mod titlebar;
 
 use std::sync::Arc;
 
 use ameya_core::services::library::LibraryProjectSnapshot;
 use nana_ui::{
+    core::ControlSize,
     css,
     runtime::{
         view::{
-            button, capsule_bar, column, computed, divider, dynamic, empty_state, entity_ref,
-            heading_row, heading_tools, row, select, text_area, text_input, widget, AnyView,
-            CapsuleItem, Computed, DesktopShellElExt, El, EntityRef, IntoProp, IntoView, Signal,
-            Writable,
+            action_menu_item, breadcrumb, button, capsule_bar, column, computed, dynamic, each,
+            empty_state, entity_ref, group_block, heading_row, heading_tools, row, select,
+            settings_row, text_input, widget, AnyView, CapsuleItem, Computed, DesktopShellElExt,
+            El, EntityRef, IntoProp, IntoView, SettingsRowElExt, Signal, Writable,
         },
-        Activate, Button, Card, CommandPalette, CommandPaletteEvent, CommandPaletteItem,
-        DesktopShell, Divider, FormField, Icon, IconButton, Icons, LengthSpec, NodeStyle,
-        OverlayHost, ScrollAxes, ScrollView, SearchDropdown, SearchDropdownOption, Select,
-        SelectOption, SemanticColorRole, Stack, Text, WorkspaceModel,
+        ActionMenu, Activate, Button, Card, CommandPalette, CommandPaletteEvent,
+        CommandPaletteItem, DesktopShell, FormField, Icon, IconButton, Icons, LengthSpec, ListItem,
+        NodeStyle, OverlayHost, RowToolsRest, ScrollAxes, ScrollView, SearchDropdown,
+        SearchDropdownOption, Select, SelectOption, SemanticColorRole, SettingsRow, Stack, Text,
+        TextArea, WorkspaceModel,
     },
-    theme::{RadiusTier, TypeRole},
-    ButtonKind, RegionId, RegionRole, RegionState, WorkspaceLayout,
+    theme::{ElevationRole, RadiusTier, SpacingStep, TextWeight, TypeRole},
+    widgets::{Breadcrumb, BreadcrumbEvent},
+    ButtonKind, CardKind, RegionId, RegionRole, RegionState, WorkspaceLayout,
 };
 
+pub use titlebar::path;
+
 use crate::{
-    app::Context,
     message::Msg,
     ui::{entity_key, objects, send, Area, Kind, Ui},
 };
+
+/// 右侧停靠面板的宽度：默认、最窄、最宽。
+const PANEL: [f32; 3] = [360.0, 320.0, 640.0];
+const SIDEBAR: [f32; 3] = [240.0, 200.0, 360.0];
 
 #[derive(Clone, Copy)]
 pub struct Refs {
     pub shell: EntityRef<DesktopShell>,
     pub overlay: EntityRef<OverlayHost>,
+    pub breadcrumb: EntityRef<Breadcrumb>,
     pub status: EntityRef<Stack>,
 }
 
@@ -48,33 +61,54 @@ impl Refs {
         Self {
             shell: entity_ref(),
             overlay: entity_ref(),
+            breadcrumb: entity_ref(),
             status: entity_ref(),
         }
     }
 }
 
-pub fn shell(ui: Ui, refs: Refs, context: Context) -> impl IntoView {
+pub fn shell(ui: Ui, refs: Refs) -> impl IntoView {
     let layout = WorkspaceLayout::new([
         RegionState::new(RegionId::Resources, RegionRole::Resources)
-            .size(220.0)
-            .min_size(180.0)
-            .max_size(360.0)
+            .size(SIDEBAR[0])
+            .min_size(SIDEBAR[1])
+            .max_size(SIDEBAR[2])
             .collapsible(true)
             .resizable(true),
         RegionState::new(RegionId::Primary, RegionRole::Primary)
             .min_size(480.0)
             .fill_priority(1),
+        RegionState::new(RegionId::Inspector, RegionRole::Inspector)
+            .size(PANEL[0])
+            .min_size(PANEL[1])
+            .max_size(PANEL[2])
+            .hidden(true)
+            .resizable(true),
     ])
     .expect("工作区区域 id 唯一");
     let shell =
-        widget(DesktopShell::from_model(WorkspaceModel::with_layout(layout)).title("Ameya"))
-            .entity_ref(refs.shell)
-            .title_leading(
-                widget(IconButton::new(Icons::Sidebar, "切换侧栏"))
-                    .on_cx(send::<_, Activate>(Msg::ToggleSidebar)),
-            )
-            .navigation(sidebar::sidebar(ui))
-            .primary(page(ui, context));
+        widget(
+            DesktopShell::from_model(WorkspaceModel::with_layout(layout))
+                .title("Ameya")
+                .title_center_width(480.0),
+        )
+        .entity_ref(refs.shell)
+        .title_leading(
+            widget(IconButton::new(Icons::Sidebar, "切换侧栏").with_tooltip("切换侧栏"))
+                .on_cx(send::<_, Activate>(Msg::ToggleSidebar)),
+        )
+        .title_center(breadcrumb().entity_ref(refs.breadcrumb).on_cx(
+            move |_, event: &BreadcrumbEvent, cx| {
+                let step = path(ui).into_iter().nth(event.index);
+                if let Some(message) = step.and_then(|step| step.target) {
+                    cx.dispatch_program_all(message);
+                }
+            },
+        ))
+        .title_trailing(titlebar::tools(ui))
+        .navigation(sidebar::sidebar(ui))
+        .primary(page(ui))
+        .inspector(panel::panel(ui));
     // 提示层在对话框之上，对话框打开时仍能看到保存失败等提示。
     widget(Stack::fill_column(0.0)).children((
         shell,
@@ -85,7 +119,7 @@ pub fn shell(ui: Ui, refs: Refs, context: Context) -> impl IntoView {
     ))
 }
 
-fn page(ui: Ui, context: Context) -> impl IntoView {
+fn page(ui: Ui) -> impl IntoView {
     #[derive(Clone, PartialEq)]
     enum Page {
         Fatal(String),
@@ -109,7 +143,7 @@ fn page(ui: Ui, context: Context) -> impl IntoView {
                 .message(Some(Arc::from(error.as_str())))
                 .icon(Icons::AlertTriangle),
         ),
-        Page::Settings => settings::page(ui, context.clone()).into_any(),
+        Page::Settings => settings::page(ui).into_any(),
         Page::Empty => welcome(),
         Page::Main(Area::Graph) => graph::page(ui).into_any(),
         Page::Main(Area::Timeline) => timeline::page(ui).into_any(),
@@ -126,7 +160,7 @@ fn welcome() -> AnyView {
                 "项目保存在本机。可以新建空项目，或先用示例项目了解资料、图谱和审计如何配合。",
             )))
             .icon(Icons::Workspace)
-            .action(row().gap(8).children((
+            .action(row().css(css! { gap: theme(space-sm); }).children((
                 primary("新建项目", Msg::EditProject { create: true }),
                 action("打开示例项目", Msg::CreateSample),
                 action("导入归档", Msg::Import),
@@ -146,7 +180,7 @@ pub fn command_palette(items: Vec<CommandPaletteItem>) -> impl IntoView {
     })
 }
 
-// ---- 共用的小部件 ----
+// ---- 按钮与文字 ----
 
 fn action(label: impl IntoProp<String>, message: Msg) -> El<Button> {
     button(label)
@@ -162,12 +196,45 @@ fn quiet(label: impl IntoProp<String>, message: Msg) -> El<Button> {
     action(label, message).kind(ButtonKind::Ghost)
 }
 
+/// 行内的小按钮，和同一行的菜单等高。
+fn row_action(label: impl IntoProp<String>, message: Msg) -> El<Button> {
+    widget(Button::new("").size(ControlSize::Small))
+        .label(label)
+        .kind(ButtonKind::Subtle)
+        .on_cx(send::<_, Activate>(message))
+}
+
+/// 标题行和列表行上的图标工具。
+fn tool(icon: Icon, label: impl Into<Arc<str>>, message: Msg) -> El<IconButton> {
+    let label = label.into();
+    widget(IconButton::tool(icon, label.clone()).with_tooltip(label))
+        .on_cx(send::<_, Activate>(message))
+}
+
 fn typed(value: impl IntoProp<String>, role: TypeRole, color: SemanticColorRole) -> El<Text> {
     widget(Text::new("").role(role).color(color)).value(value)
 }
 
-fn heading(value: impl IntoProp<String>) -> El<Text> {
-    typed(value, TypeRole::Heading, SemanticColorRole::Text)
+fn title(value: impl IntoProp<String>) -> El<Text> {
+    widget(
+        Text::new("")
+            .role(TypeRole::Title)
+            .weight(TextWeight::Semibold)
+            .color(SemanticColorRole::Text)
+            .truncating(),
+    )
+    .value(value)
+}
+
+/// 分组标题：小号、半粗、次要色。
+fn caption(value: impl IntoProp<String>) -> El<Text> {
+    widget(
+        Text::new("")
+            .role(TypeRole::Meta)
+            .weight(TextWeight::Semibold)
+            .color(SemanticColorRole::Muted),
+    )
+    .value(value)
 }
 
 fn section(value: impl IntoProp<String>) -> El<Text> {
@@ -182,20 +249,71 @@ fn body(value: impl IntoProp<String>) -> El<Text> {
     typed(value, TypeRole::Body, SemanticColorRole::Text)
 }
 
-/// 页面顶栏：左侧标题，右侧操作。
-fn page_header(title: impl IntoProp<String>, tools: impl IntoView) -> impl IntoView {
+// ---- 版式 ----
+
+/// 滚动的居中内容列，所有以阅读和填写为主的页面共用。
+fn page_column(content: impl IntoView) -> impl IntoView {
+    scroll(
+        column()
+            .css(css! { width: 100%; align-items: center; padding: theme(space-page); })
+            .children(
+                column()
+                    .css(css! { width: 100%; max-width: 760px; gap: theme(space-page-tight); })
+                    .children(content),
+            ),
+    )
+}
+
+/// 页面标题行：左侧标题，右侧筛选和新建。
+fn page_title(name: impl IntoProp<String>, tools: impl IntoView) -> impl IntoView {
+    heading_row(
+        title(name),
+        heading_tools(tools)
+            .inline()
+            .css(css! { gap: theme(space-sm); }),
+    )
+}
+
+/// 一组相关的行：小标题在上，淡底块在下。
+fn group(name: impl IntoProp<String>, tools: impl IntoView, rows: impl IntoView) -> impl IntoView {
+    captioned(name, tools, group_block(rows))
+}
+
+/// 小标题加内容。可点开的列表直接平铺，不套底色。
+fn captioned(
+    name: impl IntoProp<String>,
+    tools: impl IntoView,
+    content: impl IntoView,
+) -> El<Stack, impl IntoView> {
     column()
-        .css(css! { width: 100%; flex-shrink: 0; })
+        .css(css! { gap: theme(space-sm); width: 100%; })
         .children((
-            heading_row(
-                heading(title),
-                heading_tools(tools)
-                    .inline()
-                    .css(css! { gap: theme(space-md); }),
-            )
-            .css(css! { padding: 0 theme(space-xxxl); height: 48px; width: 100%; }),
-            divider(),
+            heading_row(caption(name), heading_tools(tools))
+                .css(css! { padding: 0 theme(space-xl); width: 100%; }),
+            content,
         ))
+}
+
+/// 分组里的一行：名称在左，控件右对齐成一列。
+fn property(label: &'static str, control: impl IntoView) -> El<SettingsRow, impl IntoView> {
+    settings_row(label).control(
+        column()
+            .css(css! { width: 320px; flex-shrink: 0; align-items: stretch; })
+            .children(control),
+    )
+}
+
+fn text_property(
+    label: &'static str,
+    placeholder: &'static str,
+    value: impl Writable<String>,
+) -> impl IntoView {
+    property(label, line_input(label, placeholder, value))
+}
+
+/// 只读的一行：名称在左，取值在右。
+fn fact(label: &'static str, value: String) -> impl IntoView {
+    settings_row(label).control(muted(value))
 }
 
 fn tab<K>(key: K, icon: Icon, label: &'static str) -> CapsuleItem<K> {
@@ -219,27 +337,65 @@ fn switcher<K: Copy + PartialEq + Send + 'static>(
         })
 }
 
-/// 主区内的左右分栏：左侧固定宽度，右侧占满。
-fn split(side: impl IntoView, main: impl IntoView) -> impl IntoView {
-    row()
-        .css(css! { width: 100%; height: 100%; flex-grow: 1; min-height: 0; })
-        .children((
-            side,
-            widget(Divider::vertical()),
-            column()
-                .css(css! { flex-grow: 1; flex-basis: 0; min-width: 0; height: 100%; })
-                .children(main),
-        ))
+/// 页面上的一段长文字：小标题和其他分组对齐，输入框占满内容列。
+fn passage(
+    label: &'static str,
+    placeholder: &'static str,
+    rows: usize,
+    value: impl Writable<String>,
+) -> impl IntoView {
+    captioned(label, (), long_input(label, placeholder, rows, value))
 }
 
-fn card(content: impl IntoView) -> El<Card, impl IntoView> {
+/// 平铺的可点列表行，文字与小标题左缘对齐。
+fn list_row(label: impl IntoProp<String>) -> El<ListItem> {
+    widget(ListItem::new("").tools_rest(RowToolsRest::Reserve))
+        .css(css! { padding: 0 theme(space-xl); })
+        .label(label)
+}
+
+/// 浮在内容上的卡片：输入区、保存栏。
+fn raised(content: impl IntoView) -> El<Card, impl IntoView> {
+    let mut card = Card::new().kind(CardKind::Surface);
+    card.style = card
+        .style
+        .clone()
+        .surface(SemanticColorRole::Raised)
+        .border(SemanticColorRole::BorderSoft, nana_ui::HAIRLINE)
+        .radius(RadiusTier::Xxl)
+        .gap_step(SpacingStep::Xs)
+        .padding_step(SpacingStep::Md, SpacingStep::Md)
+        .elevation(ElevationRole::Surface);
+    widget(card)
+        .css(css! { width: 100%; max-width: 760px; flex-shrink: 0; })
+        .children(content)
+}
+
+/// 固定在内容列底部的一条，两侧与内容列对齐。
+fn dock(content: impl IntoView) -> impl IntoView {
+    column()
+        .css(css! { width: 100%; flex-shrink: 0; align-items: center; padding: theme(space-md) theme(space-page) theme(space-xxxl) theme(space-page); })
+        .children(content)
+}
+
+/// 就地展开的小表单，与它所属的列表同宽。
+fn form_block(content: impl IntoView) -> impl IntoView {
     widget(
-        Card::new()
-            .border(SemanticColorRole::BorderSoft)
-            .radius(RadiusTier::Lg),
+        Stack::column(0.0)
+            .width(LengthSpec::Fill)
+            .surface(SemanticColorRole::Subtle)
+            .radius(RadiusTier::Md)
+            .gap_step(SpacingStep::Xl)
+            .padding_step(SpacingStep::Xl, SpacingStep::Xl),
     )
-    .css(css! { width: 100%; })
     .children(content)
+}
+
+/// 一排操作，靠右，主按钮在最后。
+fn buttons() -> El<Stack> {
+    row().css(
+        css! { gap: theme(space-sm); width: 100%; justify-content: flex-end; align-items: center; },
+    )
 }
 
 fn scroll(content: impl IntoView) -> impl IntoView {
@@ -266,6 +422,9 @@ fn centered(content: impl IntoView) -> AnyView {
         .into_any()
 }
 
+// ---- 输入 ----
+
+/// 名称在上、控件在下的表单项，用于面板和对话框这类窄处。
 fn field(label: &'static str, control: impl IntoView) -> El<FormField> {
     widget(FormField::new(label))
         .css(css! { width: 100%; min-width: 0; })
@@ -295,26 +454,24 @@ fn line_input(
 fn area_field(
     label: &'static str,
     placeholder: &'static str,
-    height: f32,
+    rows: usize,
     value: impl Writable<String>,
 ) -> El<FormField> {
-    field(
-        label,
-        text_area()
-            .label(Some(Arc::from(label)))
-            .placeholder(Arc::from(placeholder))
-            .model(value)
-            .width(Some(LengthSpec::Fill))
-            .height(Some(LengthSpec::Px(height)))
-            .css(css! { border-radius: theme(radius-lg); }),
-    )
+    field(label, long_input(label, placeholder, rows, value))
 }
 
-fn pair(left: impl IntoView, right: impl IntoView) -> impl IntoView {
-    let half = || column().css(css! { flex-grow: 1; flex-basis: 0; min-width: 0; });
-    row()
-        .css(css! { gap: theme(space-xl); width: 100%; align-items: flex-start; })
-        .children((half().children(left), half().children(right)))
+/// 随内容增高的多行输入，至少 `rows` 行。
+fn long_input(
+    label: &'static str,
+    placeholder: &'static str,
+    rows: usize,
+    value: impl Writable<String>,
+) -> El<TextArea> {
+    widget(TextArea::new("").auto_grow(rows, rows.max(12)))
+        .label(Some(Arc::from(label)))
+        .placeholder(Arc::from(placeholder))
+        .model(value)
+        .width(Some(LengthSpec::Fill))
 }
 
 fn choice(
@@ -326,14 +483,50 @@ fn choice(
         .label(Some(Arc::from(label)))
         .options(options)
         .model(value)
-        .width(Some(LengthSpec::Px(180.0)))
+        .width(Some(LengthSpec::Fill))
+}
+
+/// 胶囊形的取值菜单，放在输入区和标题行里。
+fn picker(
+    name: &'static str,
+    icon: Icon,
+    options: impl Fn() -> Vec<SelectOption> + Send + 'static,
+    value: Signal<Option<Arc<str>>>,
+) -> impl IntoView {
+    let options = computed(options);
+    let label = computed(move || {
+        let value = value.get();
+        options.with(|options| {
+            options
+                .iter()
+                .find(|option| Some(&option.value) == value.as_ref())
+                .map_or_else(|| Arc::from(name), |option| option.label.clone())
+        })
+    });
+    widget(
+        ActionMenu::new()
+            .picker_trigger(Some(icon), name)
+            .trigger_kind(ButtonKind::Ghost)
+            .accessible_name(name),
+    )
+    .label(move || label.get())
+    .children(each(
+        options,
+        |option| (option.value.clone(), option.label.clone()),
+        move |option| {
+            let (current, chosen) = (option.value.clone(), option.value);
+            action_menu_item(option.label)
+                .active(move || value.with(|value| value.as_ref() == Some(&current)))
+                .on(move |_: &Activate| value.set(Some(chosen.clone())))
+        },
+    ))
 }
 
 /// 按名称搜索的对象选择器，选项随资料库更新。
 fn object_picker(
     ui: Ui,
     placeholder: &'static str,
-    accepts: impl Fn(Kind, &str) -> bool + Send + Copy + 'static,
+    accepts: impl Fn(Kind, &str) -> bool + Send + 'static,
     selected: impl Fn() -> Option<Arc<str>> + Send + 'static,
 ) -> El<SearchDropdown> {
     let options = object_options(ui, accepts);
@@ -345,7 +538,7 @@ fn object_picker(
 
 fn object_options(
     ui: Ui,
-    accepts: impl Fn(Kind, &str) -> bool + Send + Copy + 'static,
+    accepts: impl Fn(Kind, &str) -> bool + Send + 'static,
 ) -> Computed<Vec<SearchDropdownOption>> {
     computed(move || {
         ui.library.with(|library: &LibraryProjectSnapshot| {

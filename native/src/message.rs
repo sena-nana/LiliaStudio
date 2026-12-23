@@ -6,13 +6,16 @@ use ameya_core::{
 };
 use nana_ui::runtime::CommandPaletteEvent;
 
-use crate::ui::{Area, Kind, SettingsPage};
+use crate::ui::{Area, Kind, Panel, SettingsPage};
 
 #[derive(Debug, Clone)]
 pub enum Msg {
     Go(Area),
     ShowKind(Kind),
+    ToggleKind(Kind),
     ToggleSidebar,
+    TogglePanel(Panel),
+    ClosePanel,
 
     Open(EntityRef),
     New(Kind),
@@ -42,6 +45,7 @@ pub enum Msg {
     RestoreRelation(String),
     AcceptSuggestion(usize),
 
+    EditTrait(bool),
     SaveTrait,
     DeleteTrait(String),
 
@@ -56,6 +60,7 @@ pub enum Msg {
     SaveAnswer(String),
 
     OpenSettings(SettingsPage),
+    LeaveSettings,
     SaveProvider(AiProviderKind),
     ClearProviderKey(AiProviderKind),
     TestProvider(AiProviderKind),
@@ -131,6 +136,14 @@ impl Msg {
             action,
         })
     }
+
+    /// 会换掉右侧正在编辑的模板的操作。
+    pub fn leaves_template(&self) -> bool {
+        matches!(
+            self,
+            Self::ClosePanel | Self::SelectTemplate(_) | Self::NewTemplate | Self::CopyTemplate
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,4 +151,12 @@ pub struct Confirmation {
     pub title: &'static str,
     pub detail: &'static str,
     pub action: &'static str,
+}
+
+impl Confirmation {
+    pub const DISCARD_TEMPLATE: Self = Self {
+        title: "放弃模板修改",
+        detail: "模板的修改还没有保存，继续后会丢失。",
+        action: "放弃修改",
+    };
 }

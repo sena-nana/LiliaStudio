@@ -16,9 +16,10 @@ use ameya_core::{
     studio::{DeletedObject, Diagnostics, ThemePreference},
 };
 use nana_ui::{
+    icons_tabler as tabler,
     runtime::{
         view::{signal, store, Signal, Store, StorePath},
-        Icon, Icons, StatusTone,
+        Icon, StatusTone,
     },
     GraphViewport,
 };
@@ -49,6 +50,8 @@ impl Area {
         Self::Audit,
         Self::Assistant,
     ];
+    /// 横跨全部资料的四个视角，侧栏顶部常驻。
+    pub const LENSES: [Self; 4] = [Self::Graph, Self::Timeline, Self::Audit, Self::Assistant];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -58,6 +61,17 @@ impl Area {
             Self::Audit => "审计",
             Self::Assistant => "助手",
             Self::Settings => "设置",
+        }
+    }
+
+    pub fn icon(self) -> Icon {
+        match self {
+            Self::Library => tabler::BOOK,
+            Self::Graph => tabler::AFFILIATE,
+            Self::Timeline => tabler::TIMELINE,
+            Self::Audit => tabler::SHIELD_CHECK,
+            Self::Assistant => tabler::SPARKLES,
+            Self::Settings => tabler::SETTINGS,
         }
     }
 }
@@ -106,10 +120,10 @@ impl Kind {
 
     pub fn icon(self) -> Icon {
         match self {
-            Self::Entry => Icons::File,
-            Self::Character => Icons::Bot,
-            Self::Event => Icons::Activity,
-            Self::Axiom => Icons::ShieldCheck,
+            Self::Entry => tabler::NOTEBOOK,
+            Self::Character => tabler::USER,
+            Self::Event => tabler::CALENDAR_EVENT,
+            Self::Axiom => tabler::SCALE,
         }
     }
 }
@@ -136,11 +150,21 @@ impl Selection {
     }
 }
 
+/// 对象旁边可以停靠的内容，一次一个。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DetailTab {
-    Profile,
+pub enum Panel {
     Relations,
     Growth,
+    Assistant,
+}
+
+/// 右侧停靠面板此刻显示的内容，由所在页面和选中项决定。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Docked {
+    Object(Panel, EntityRef),
+    Node(EntityRef),
+    Job(String),
+    Template,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -161,12 +185,26 @@ pub enum SettingsPage {
 
 impl SettingsPage {
     pub const ALL: [Self; 5] = [
+        Self::Appearance,
         Self::Providers,
         Self::Prompts,
         Self::Index,
         Self::Data,
-        Self::Appearance,
     ];
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Providers => "providers",
+            Self::Prompts => "prompts",
+            Self::Index => "index",
+            Self::Data => "data",
+            Self::Appearance => "appearance",
+        }
+    }
+
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|page| page.slug() == slug)
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -205,10 +243,12 @@ pub struct Ui {
     pub issues: Signal<Vec<AuditIssue>>,
     pub deleted: Signal<Vec<DeletedObject>>,
 
+    /// 侧栏资料树里收起的分类。
+    pub collapsed: Signal<Vec<Kind>>,
     pub filter: Signal<String>,
     pub selection: Signal<Option<Selection>>,
     pub editor: Signal<Option<Editor>>,
-    pub detail_tab: Signal<DetailTab>,
+    pub panel: Signal<Option<Panel>>,
     pub forms: Store<Forms>,
     pub saved: Signal<Forms>,
     pub form_error: Signal<Option<String>>,
@@ -217,6 +257,7 @@ pub struct Ui {
     pub relation_open: Signal<bool>,
     pub suggestions: Signal<Vec<RelationSuggestion>>,
     pub trait_form: Store<TraitForm>,
+    pub trait_open: Signal<bool>,
 
     pub graph_kinds: Signal<Vec<Kind>>,
     pub graph_focus: Signal<Option<EntityRef>>,
@@ -243,6 +284,7 @@ pub struct Ui {
     pub provider_checks: Signal<Vec<(AiProviderKind, ProviderCheck)>>,
     pub templates: Signal<Vec<PromptTemplate>>,
     pub template: Store<TemplateForm>,
+    pub saved_template: Signal<TemplateForm>,
     pub index: Signal<Option<Result<RagIndexStatus, String>>>,
     pub diagnostics: Signal<Option<Diagnostics>>,
     pub theme: Signal<ThemePreference>,
@@ -267,10 +309,11 @@ impl Ui {
             library: signal(LibraryProjectSnapshot::default()),
             issues: signal(Vec::new()),
             deleted: signal(Vec::new()),
+            collapsed: signal(Vec::new()),
             filter: signal(String::new()),
             selection: signal(None),
             editor: signal(None),
-            detail_tab: signal(DetailTab::Profile),
+            panel: signal(None),
             forms: store(blank.clone()),
             saved: signal(blank),
             form_error: signal(None),
@@ -278,6 +321,7 @@ impl Ui {
             relation_open: signal(false),
             suggestions: signal(Vec::new()),
             trait_form: store(TraitForm::default()),
+            trait_open: signal(false),
             graph_kinds: signal(Kind::ALL.to_vec()),
             graph_focus: signal(None),
             graph_nearby: signal(false),
@@ -294,12 +338,13 @@ impl Ui {
             question: signal(String::new()),
             scenario: signal(String::new()),
             constraints: signal(String::new()),
-            settings_page: signal(SettingsPage::Providers),
+            settings_page: signal(SettingsPage::Appearance),
             providers: store(ProvidersForm::default()),
             saved_providers: signal(ProvidersForm::default()),
             provider_checks: signal(Vec::new()),
             templates: signal(Vec::new()),
             template: store(TemplateForm::default()),
+            saved_template: signal(TemplateForm::default()),
             index: signal(None),
             diagnostics: signal(None),
             theme: signal(ThemePreference::System),
@@ -316,6 +361,51 @@ impl Ui {
             && self
                 .forms
                 .with(|forms| self.saved.with(|saved| forms != saved))
+    }
+
+    pub fn template_open(&self) -> bool {
+        self.template
+            .with(|form| form.id.is_some() || !form.name.is_empty())
+    }
+
+    pub fn template_dirty(&self) -> bool {
+        self.template_open()
+            && self
+                .template
+                .with(|form| self.saved_template.with(|saved| form != saved))
+    }
+
+    /// 已保存的当前对象。
+    pub fn current(&self) -> Option<EntityRef> {
+        self.selection
+            .with(|selection| selection.as_ref().and_then(Selection::entity).cloned())
+    }
+
+    pub fn docked(&self) -> Option<Docked> {
+        match self.area.get() {
+            Area::Settings => (self.settings_page.get() == SettingsPage::Prompts
+                && self.template_open())
+            .then_some(Docked::Template),
+            _ if self.project_id.with(Option::is_none) => None,
+            Area::Library => {
+                let (panel, entity) = (self.panel.get()?, self.current()?);
+                let growth = panel == Panel::Growth;
+                (!growth || Kind::of(&entity) == Some(Kind::Character))
+                    .then_some(Docked::Object(panel, entity))
+            }
+            Area::Graph => {
+                let entity = self.graph_focus.get()?;
+                self.library.with(|library| title_of(library, &entity))?;
+                Some(Docked::Node(entity))
+            }
+            Area::Assistant if self.assistant_tab.get() == AssistantTab::Jobs => {
+                let id = self.job_id.get()?;
+                self.jobs
+                    .with(|jobs| jobs.iter().any(|job| job.id == id))
+                    .then_some(Docked::Job(id))
+            }
+            _ => None,
+        }
     }
 
     /// 编辑器里正在写的标题，保存前也能在界面上辨认当前对象。

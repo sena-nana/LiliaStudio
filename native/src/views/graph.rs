@@ -1,21 +1,24 @@
+//! 图谱：资料与关系的画布，选中的对象在右侧面板里展开。
+
 use std::sync::Arc;
 
 use ameya_core::domain::relation::EntityRef;
 use nana_ui::{
-    css,
+    css, icons_tabler as tabler,
     runtime::{
         view::{
-            callout, chip, column, computed, dynamic, each, empty_state, list_item, row, signal,
-            switch, when, widget, ChipElExt, IntoView,
+            button, callout, chip, column, computed, each, empty_state, row, signal, switch, when,
+            widget, ChipElExt, IntoView,
         },
-        Activate, Divider, GraphCanvas, GraphCanvasEvent, Icons, LengthSpec, SemanticColorRole,
-        SizeChanged, StatusTone,
+        Activate, GraphCanvas, GraphCanvasEvent, Icons, LengthSpec, SemanticColorRole, SizeChanged,
+        StatusTone,
     },
-    GraphEdge, GraphEdgeMarker, GraphEdgeRouting, GraphEndpoint, GraphModel, GraphNode, GraphPoint,
-    GraphPort, GraphPortKind, GraphPortSide, GraphSelection, GraphSize, GraphViewport,
+    theme::space,
+    ButtonKind, GraphEdge, GraphEdgeMarker, GraphEdgeRouting, GraphEndpoint, GraphModel, GraphNode,
+    GraphPoint, GraphPort, GraphPortKind, GraphPortSide, GraphSelection, GraphSize, GraphViewport,
 };
 
-use super::{action, centered, heading, muted, page_header, Msg};
+use super::{action, captioned, centered, list_row, muted, quiet, title, Msg};
 use crate::{
     graph_layout::layout,
     ui::{entity_key, objects, parse_entity, send, title_of, Kind, Ui},
@@ -75,60 +78,47 @@ pub fn page(ui: Ui) -> impl IntoView {
                 })
         })
         .collect();
-    column().css(css! { width: 100%; height: 100%; }).children((
-        page_header(
-            "图谱",
+    column()
+        .css(css! { width: 100%; height: 100%; })
+        .children((
             row()
-                .css(css! { gap: theme(space-md); align-items: center; })
+                .css(css! { gap: theme(space-xs); align-items: center; width: 100%; flex-shrink: 0; padding: theme(space-md) theme(space-xxxl); })
                 .children((
-                    row().css(css! { gap: theme(space-xs); }).children(kinds),
+                    kinds,
+                    column().css(css! { flex-grow: 1; }),
                     switch("只看邻域")
-                        .width(Some(LengthSpec::Px(116.0)))
+                        .width(Some(LengthSpec::Px(148.0)))
                         .model(ui.graph_nearby)
                         .disabled(move || ui.graph_focus.with(Option::is_none)),
-                    nana_ui::runtime::view::button("适应画布").on(move |_: &Activate| {
-                        ui.graph_moved.set(Default::default());
-                        ui.graph_viewport.set(None);
-                    }),
+                    button("适应画布")
+                        .kind(ButtonKind::Ghost)
+                        .on(move |_: &Activate| {
+                            ui.graph_moved.set(Default::default());
+                            ui.graph_viewport.set(None);
+                        }),
                 )),
-        ),
-        when(
-            move || scene.with(|scene| scene.hidden > 0),
-            move || {
-                row()
-                    .css(css! { padding: theme(space-md) theme(space-xxxl); width: 100%; })
-                    .children(callout(Icons::About, StatusTone::Info, move || {
-                        format!(
-                            "还有 {} 个对象未显示。选中一个对象并打开「只看邻域」，或减少类型。",
-                            scene.with(|scene| scene.hidden)
-                        )
-                    }))
-            },
-        ),
-        when(empty, || {
-            centered(
-                empty_state("没有可以显示的对象")
-                    .message(Some(Arc::from(
-                        "新建资料并建立关系，或打开上方的类型筛选。",
-                    )))
-                    .icon(Icons::Nodes),
-            )
-        }),
-        when(
-            move || !empty(),
-            move || {
-                row()
-                    .css(css! { width: 100%; height: 100%; flex-grow: 1; min-height: 0; })
-                    .children((
-                        column()
-                            .css(css! { flex-grow: 1; flex-basis: 0; min-width: 0; height: 100%; })
-                            .children(canvas(ui, model)),
-                        inspector(ui),
-                    ))
-            },
-        )
-        .grow(),
-    ))
+            when(
+                move || scene.with(|scene| scene.hidden > 0),
+                move || {
+                    row()
+                        .css(css! { padding: 0 theme(space-xxxl) theme(space-md) theme(space-xxxl); width: 100%; })
+                        .children(callout(Icons::About, StatusTone::Info, move || {
+                            format!(
+                                "还有 {} 个对象未显示。选中一个对象并打开「只看邻域」，或减少类型。",
+                                scene.with(|scene| scene.hidden)
+                            )
+                        }))
+                },
+            ),
+            when(empty, || {
+                centered(
+                    empty_state("没有可以显示的对象")
+                        .message(Some(Arc::from("新建资料并建立关系，或打开上方的类型。")))
+                        .icon(tabler::AFFILIATE),
+                )
+            }),
+            when(move || !empty(), move || canvas(ui, model)).grow(),
+        ))
 }
 
 fn canvas(ui: Ui, model: nana_ui::runtime::view::Computed<GraphModel>) -> impl IntoView {
@@ -186,41 +176,44 @@ fn canvas(ui: Ui, model: nana_ui::runtime::view::Computed<GraphModel>) -> impl I
     })
 }
 
-fn inspector(ui: Ui) -> impl IntoView {
-    dynamic(ui.graph_focus, move |focus| {
-        let entity = focus.clone()?;
-        let title = ui.library.with(|library| title_of(library, &entity))?;
-        let links = computed({
-            let entity = entity.clone();
-            move || neighbours(ui, &entity)
-        });
-        let kind = Kind::of(&entity).map(Kind::label).unwrap_or_default();
-        Some((
-            widget(Divider::vertical()),
-            column()
-                .css(css! {
-                    width: 260px; height: 100%; flex-shrink: 0; gap: theme(space-lg); padding: theme(space-xxxl);
-                })
-                .children((
-                    muted(kind),
-                    heading(title),
-                    row().css(css! { gap: theme(space-md); }).children((
-                        action("打开", Msg::Open(entity.clone())),
-                        action("问助手", Msg::AskAbout(entity)),
-                    )),
-                    super::scroll(each(
-                        links,
-                        |link| link.clone(),
-                        |(label, other, title)| {
-                            list_item(title)
-                                .detail(label)
-                                .on_cx(send::<_, Activate>(Msg::ShowInGraph(other)))
-                        },
-                    )
-                    .gap(2)),
+/// 右侧面板里的对象详情。
+pub fn node(ui: Ui, entity: EntityRef) -> impl IntoView {
+    let name = ui
+        .library
+        .with(|library| title_of(library, &entity))
+        .unwrap_or_default();
+    let kind = Kind::of(&entity).map(Kind::label).unwrap_or_default();
+    let links = computed({
+        let entity = entity.clone();
+        move || neighbours(ui, &entity)
+    });
+    (
+        column()
+            .css(css! { gap: theme(space-xl); width: 100%; padding: 0 theme(space-xl); })
+            .children((
+                column()
+                    .css(css! { gap: theme(space-xxs); width: 100%; })
+                    .children((title(name), muted(kind))),
+                row().css(css! { gap: theme(space-sm); }).children((
+                    action("打开", Msg::Open(entity.clone())),
+                    quiet("问助手", Msg::AskAbout(entity)),
                 )),
-        ))
-    })
+            )),
+        captioned(
+            move || format!("相连 {}", links.with(Vec::len)),
+            (),
+            each(
+                links,
+                |link| link.clone(),
+                |(label, other, title)| {
+                    list_row(title)
+                        .detail(label)
+                        .on_cx(send::<_, Activate>(Msg::ShowInGraph(other)))
+                },
+            )
+            .gap(space::XXS),
+        ),
+    )
 }
 
 fn neighbours(ui: Ui, entity: &EntityRef) -> Vec<(String, EntityRef, String)> {
