@@ -7,7 +7,7 @@
 - Linux：
 
 ```bash
-sudo apt-get install -y libxkbcommon-dev libwayland-dev libdbus-1-dev libfontconfig1-dev pkg-config mesa-vulkan-drivers
+sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libdbus-1-dev libfontconfig1-dev pkg-config mesa-vulkan-drivers
 ```
 
 NanaUI 以 git 依赖锁定到具体提交。升级时同时修改 `native/Cargo.toml` 里的 `nana-ui` 和 `nana-ui-devtools`，并确认 `winit` 版本与 NanaUI 一致。
