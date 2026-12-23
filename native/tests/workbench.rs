@@ -444,3 +444,65 @@ fn audit_turns_matching_text_into_a_link() {
     assert_eq!(bench.stored().references.len(), links + 1);
     assert!(!bench.sees("阵营可以改为引用"));
 }
+
+#[test]
+fn history_shows_what_changed_and_restores_it() {
+    let mut bench = Bench::sample();
+    bench.click("角色");
+    bench.click("罗恩");
+    bench.click("更多操作");
+    bench.click("修改历史");
+    bench.assert_sees("还没有修改过。保存修改后，之前的内容会留在这里。");
+    let original = bench.ui().forms.get_untracked().character.motivations;
+
+    bench.fill("动机", "弥补过错");
+    bench.click("保存");
+    bench.assert_sees("改了动机");
+    bench.click("最初的内容");
+    bench.assert_sees(&original);
+
+    // 恢复会替换正在编辑的内容，未保存时先询问。
+    bench.fill("目标", "没保存");
+    bench.click("恢复到这一版");
+    bench.click("放弃修改");
+    let form = bench.ui().forms.get_untracked().character;
+    assert_eq!(form.motivations, original);
+    assert_ne!(form.goals, "没保存");
+    bench.assert_sees("恢复了旧版本");
+    assert!(!bench.ui().dirty());
+}
+
+#[test]
+fn a_daily_backup_restores_every_project() {
+    // 示例项目建好后又打开了一次，因此已有当天的备份。
+    let mut bench = Bench::sample();
+    bench.click("角色");
+    bench.click("罗恩");
+    bench.fill("姓名", "改坏了");
+    bench.click("保存");
+    bench.click("设置");
+    bench.click("数据");
+    bench.click("恢复");
+    bench.click("恢复备份");
+    bench.assert_sees("上次恢复之前的资料");
+    assert!(bench
+        .stored()
+        .characters
+        .iter()
+        .any(|item| item.name == "罗恩"));
+}
+
+#[test]
+fn deleting_a_trait_record_asks_first() {
+    let mut bench = Bench::sample();
+    bench.click("角色");
+    bench.click("艾琳");
+    bench.click("成长");
+    let records = bench.stored().growth.records.len();
+    bench.click("删除成长记录");
+    bench.click("取消");
+    assert_eq!(bench.stored().growth.records.len(), records);
+    bench.click("删除成长记录");
+    bench.click("删除");
+    assert_eq!(bench.stored().growth.records.len(), records - 1);
+}

@@ -4,6 +4,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use ameya_core::{
     ai::settings::AiProviderKind,
+    db::backup::Backup,
     domain::{
         event::Event,
         object_ref::{FieldLink, MENTION_FIELD},
@@ -12,6 +13,7 @@ use ameya_core::{
     },
     services::{
         audit::AuditIssue,
+        history::ObjectVersion,
         jobs::{AiJob, AiJobLog},
         library::LibraryProjectSnapshot,
         prompts::PromptTemplate,
@@ -162,6 +164,7 @@ pub enum Panel {
     Relations,
     Growth,
     Assistant,
+    History,
 }
 
 /// 右侧停靠面板此刻显示的内容，由所在页面和选中项决定。
@@ -270,6 +273,8 @@ pub struct Ui {
 
     pub relation: Store<RelationForm>,
     pub relation_open: Signal<bool>,
+    /// 当前对象的历史版本，从新到旧。
+    pub versions: Signal<Vec<ObjectVersion>>,
     pub suggestions: Signal<Vec<RelationSuggestion>>,
     pub trait_form: Store<TraitForm>,
     pub trait_open: Signal<bool>,
@@ -302,6 +307,7 @@ pub struct Ui {
     pub template: Store<TemplateForm>,
     pub saved_template: Signal<TemplateForm>,
     pub index: Signal<Option<Result<RagIndexStatus, String>>>,
+    pub backups: Signal<Vec<Backup>>,
     pub diagnostics: Signal<Option<Diagnostics>>,
     pub theme: Signal<ThemePreference>,
 
@@ -341,6 +347,7 @@ impl Ui {
             mention_chosen: signal(false),
             relation: store(RelationForm::blank()),
             relation_open: signal(false),
+            versions: signal(Vec::new()),
             suggestions: signal(Vec::new()),
             trait_form: store(TraitForm::default()),
             trait_open: signal(false),
@@ -369,6 +376,7 @@ impl Ui {
             template: store(TemplateForm::default()),
             saved_template: signal(TemplateForm::default()),
             index: signal(None),
+            backups: signal(Vec::new()),
             diagnostics: signal(None),
             theme: signal(ThemePreference::System),
             project_form: store(ProjectForm::default()),

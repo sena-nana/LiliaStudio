@@ -239,6 +239,7 @@ impl<S: StudioSource> AmeyaApp<S> {
         self.ui.selection.set(selection);
         self.ui.editor.set(editor);
         self.load_suggestions();
+        self.load_versions();
     }
 
     fn load_suggestions(&self) {
@@ -254,6 +255,14 @@ impl<S: StudioSource> AmeyaApp<S> {
             _ => Vec::new(),
         };
         self.ui.suggestions.set(suggestions);
+    }
+
+    fn load_versions(&self) {
+        let versions = match (self.current_entity(), self.studio()) {
+            (Ok(entity), Ok(studio)) => studio.versions(&entity).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        self.ui.versions.set(versions);
     }
 
     fn open(&mut self, entity: EntityRef) -> Result<(), String> {
@@ -314,6 +323,7 @@ impl<S: StudioSource> AmeyaApp<S> {
         self.ui.forms.set(forms);
         self.ui.selection.set(Some(selection));
         self.load_suggestions();
+        self.load_versions();
         Ok(())
     }
 
@@ -637,7 +647,9 @@ impl<S: StudioSource> AmeyaApp<S> {
         match page {
             SettingsPage::Index => self.load_index(),
             SettingsPage::Data => {
-                self.ui.diagnostics.set(Some(self.studio()?.diagnostics()?));
+                let studio = self.studio()?;
+                self.ui.diagnostics.set(Some(studio.diagnostics()?));
+                self.ui.backups.set(studio.backups()?);
                 self.load_projects()?;
             }
             _ => {}
@@ -967,6 +979,18 @@ impl<S: StudioSource> AmeyaApp<S> {
                 self.studio()?.restore_object(&entity)?;
                 self.load_library()?;
                 self.notify("已恢复", ToastTone::Success);
+            }
+            Msg::RestoreVersion(id) => {
+                let entity = self.studio()?.restore_version(&id)?;
+                self.load_library()?;
+                self.edit(Some(Selection::Existing(entity)));
+                self.notify("已恢复到这一版", ToastTone::Success);
+            }
+            Msg::RestoreBackup(name) => {
+                self.studio()?.restore_backup(&name)?;
+                self.load_everything()?;
+                self.open_settings(SettingsPage::Data)?;
+                self.notify("已恢复备份", ToastTone::Success);
             }
 
             Msg::Leave(choice) => {

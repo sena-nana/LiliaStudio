@@ -6,7 +6,7 @@ use nana_ui::{
     runtime::Icons,
 };
 
-use super::{assistant, graph, growth, relations, scroll, section, settings, tool, Msg};
+use super::{assistant, graph, growth, history, relations, scroll, section, settings, tool, Msg};
 use crate::ui::{Docked, Panel, Ui};
 
 pub fn panel(ui: Ui) -> impl IntoView {
@@ -39,6 +39,7 @@ fn name(ui: Ui, docked: &Docked) -> String {
             return format!("关系 {}", relations::links(ui, entity).len())
         }
         Docked::Object(Panel::Growth, _) => "成长",
+        Docked::Object(Panel::History, _) => "修改历史",
         Docked::Object(Panel::Assistant, _) => "助手",
         Docked::Node(_) => "对象",
         Docked::Job(_) => "任务",
@@ -54,6 +55,7 @@ fn content(ui: Ui, docked: Docked) -> impl IntoView {
             sections(relations::relations(ui, entity)).into_any()
         }
         Docked::Object(Panel::Growth, entity) => sections(growth::growth(ui, entity)).into_any(),
+        Docked::Object(Panel::History, _) => sections(history::history(ui)).into_any(),
         Docked::Node(entity) => sections(graph::node(ui, entity)).into_any(),
         Docked::Job(id) => sections(assistant::job(ui, id)).into_any(),
         Docked::Template => settings::template_editor(ui).into_any(),

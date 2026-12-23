@@ -109,6 +109,13 @@ fn links(theme: ThemePreference, tag: &str) {
     bench.click("保存");
     bench.click("审计");
     shot(&mut bench, tag, "link-audit");
+    bench.click("罗恩");
+    bench.fill("动机", "弥补过错");
+    bench.click("保存");
+    bench.click("更多操作");
+    bench.click("修改历史");
+    bench.click("最初的内容");
+    shot(&mut bench, tag, "history");
     bench.click("图谱");
     bench.click("显示提到");
     shot(&mut bench, tag, "link-graph");

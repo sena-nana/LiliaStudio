@@ -5,6 +5,7 @@ mod audit;
 mod dialogs;
 mod graph;
 mod growth;
+mod history;
 mod library;
 mod links;
 pub mod mentions;

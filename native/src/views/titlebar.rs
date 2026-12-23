@@ -106,6 +106,8 @@ fn object_tools(ui: Ui, entity: EntityRef) -> impl IntoView {
             growth,
             toggle(ui, Panel::Assistant, tabler::SPARKLES, "问助手"),
             widget(ActionMenu::new().trigger_icon(tabler::DOTS, "更多操作")).children((
+                action_menu_item("修改历史")
+                    .on_cx(send::<_, Activate>(Msg::TogglePanel(Panel::History))),
                 action_menu_item("在图谱中查看")
                     .on_cx(send::<_, Activate>(Msg::ShowInGraph(entity))),
                 divider(),

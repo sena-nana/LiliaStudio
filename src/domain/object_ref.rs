@@ -55,7 +55,7 @@ impl LinkField {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FieldLink {
     pub field: String,
     pub target: EntityRef,
@@ -109,6 +109,13 @@ impl<'a> ObjectRefRepository<'a> {
 
     pub fn list_project(&self, project_id: &str) -> rusqlite::Result<Vec<ObjectRef>> {
         self.list("project_id = ?1", params![project_id])
+    }
+
+    pub fn list_source(&self, source: &EntityRef) -> rusqlite::Result<Vec<ObjectRef>> {
+        self.list(
+            "source_type = ?1 AND source_id = ?2",
+            params![source.entity_type, source.entity_id],
+        )
     }
 
     pub fn list_target(&self, target: &EntityRef) -> rusqlite::Result<Vec<ObjectRef>> {

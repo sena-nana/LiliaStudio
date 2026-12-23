@@ -340,6 +340,23 @@ fn data(ui: Ui) -> impl IntoView {
                     .control(row_action("导入…", Msg::Import)),
             ),
         ),
+        when(
+            move || !ui.backups.with(Vec::is_empty),
+            move || {
+                group(
+                    "自动备份",
+                    muted("每天首次打开时备份，保留 7 天"),
+                    each(ui.backups, Clone::clone, |backup| {
+                        let title = if backup.before_restore {
+                            "上次恢复之前的资料".into()
+                        } else {
+                            backup.name.clone()
+                        };
+                        restorable(title, String::new(), Msg::RestoreBackup(backup.name))
+                    }),
+                )
+            },
+        ),
         group(
             "回收站",
             (),

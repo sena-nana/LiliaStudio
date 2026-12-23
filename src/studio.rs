@@ -18,7 +18,11 @@ use crate::{
             AiProviderSettingsDraft, AiProviderSettingsView, SecretStore,
         },
     },
-    db::{app_state::AppState, migrations::current_schema_version},
+    db::{
+        app_state::AppState,
+        backup::{list_backups, Backup},
+        migrations::current_schema_version,
+    },
     domain::{
         axiom::{Axiom, AxiomDraft, AxiomRepository},
         character::{Character, CharacterDraft, CharacterRepository},
@@ -38,6 +42,10 @@ use crate::{
             ContextQuery, ProjectContext,
         },
         character_growth::create_trait_delta_record,
+        history::{
+            link_field, list_versions, restore_version, write_object, ObjectContent,
+            ObjectSnapshot, ObjectVersion, VersionSource,
+        },
         import_export::{export_project, import_project, ProjectArchive},
         jobs::{self, AiJob, AiJobDraft, AiJobLog, JobInput},
         library::{load_project_snapshot, LibraryProjectSnapshot},
@@ -51,7 +59,6 @@ use crate::{
             load_vector_candidates_for_model, rank_vector_candidates, upsert_embedding,
             RagIndexStatus, VectorMatch,
         },
-        references::{replace_links, set_link, sync_object},
         relation_workspace::{relation_suggestions, RelationSuggestion},
         sample::create_sample_project,
         search::{semantic_search_results, SearchResult},
@@ -184,14 +191,8 @@ impl Studio {
 
     pub fn save_entry(&self, id: Option<&str>, mut draft: EntryDraft) -> Result<Entry, String> {
         draft.title = required(&draft.title, "请填写标题")?;
-        self.write(|connection| {
-            let entries = EntryRepository::new(connection);
-            let saved = match id {
-                Some(id) => entries.update(id, draft),
-                None => entries.create(draft),
-            }?;
-            sync_object(connection, &entity("entry", &saved.id))?;
-            entries.get(&saved.id).map(|entry| entry.unwrap_or(saved))
+        self.save_object(id, ObjectContent::Entry(draft), &[], |connection, id| {
+            EntryRepository::new(connection).get(id)
         })
     }
 
@@ -202,16 +203,9 @@ impl Studio {
         links: &[FieldLink],
     ) -> Result<Character, String> {
         draft.name = required(&draft.name, "请填写姓名")?;
-        self.write(|connection| {
-            let characters = CharacterRepository::new(connection);
-            let saved = match id {
-                Some(id) => characters.update(id, draft),
-                None => characters.create(draft),
-            }?;
-            let source = entity("character", &saved.id);
-            replace_links(connection, &saved.project_id, &source, links)?;
-            sync_object(connection, &source)?;
-            characters.get(&saved.id).map(|item| item.unwrap_or(saved))
+        let content = ObjectContent::Character(draft);
+        self.save_object(id, content, links, |connection, id| {
+            CharacterRepository::new(connection).get(id)
         })
     }
 
@@ -223,16 +217,9 @@ impl Studio {
         links: &[FieldLink],
     ) -> Result<Event, String> {
         draft.title = required(&draft.title, "请填写标题")?;
-        self.write(|connection| {
-            let events = EventRepository::new(connection);
-            let saved = match id {
-                Some(id) => events.update(id, draft, participants),
-                None => events.create(draft, participants),
-            }?;
-            let source = entity("event", &saved.id);
-            replace_links(connection, &saved.project_id, &source, links)?;
-            sync_object(connection, &source)?;
-            events.get(&saved.id).map(|item| item.unwrap_or(saved))
+        let content = ObjectContent::Event(draft, participants);
+        self.save_object(id, content, links, |connection, id| {
+            EventRepository::new(connection).get(id)
         })
     }
 
@@ -243,31 +230,43 @@ impl Studio {
         links: &[FieldLink],
     ) -> Result<Axiom, String> {
         draft.subject = required(&draft.subject, "请填写主语")?;
-        self.write(|connection| {
-            let axioms = AxiomRepository::new(connection);
-            let saved = match id {
-                Some(id) => axioms.update(id, draft),
-                None => axioms.create(draft),
-            }?;
-            let source = entity("axiom", &saved.id);
-            replace_links(connection, &saved.project_id, &source, links)?;
-            sync_object(connection, &source)?;
-            axioms.get(&saved.id).map(|item| item.unwrap_or(saved))
+        self.save_object(id, ObjectContent::Axiom(draft), links, |connection, id| {
+            AxiomRepository::new(connection).get(id)
         })
+    }
+
+    fn save_object<T>(
+        &self,
+        id: Option<&str>,
+        content: ObjectContent,
+        links: &[FieldLink],
+        load: impl FnOnce(&Connection, &str) -> rusqlite::Result<Option<T>>,
+    ) -> Result<T, String> {
+        let snapshot = ObjectSnapshot {
+            content,
+            links: links.to_vec(),
+        };
+        self.write(|connection| {
+            let saved = write_object(connection, id, snapshot, VersionSource::Edit)?;
+            load(connection, &saved.entity_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+        })
+    }
+
+    pub fn versions(&self, entity: &EntityRef) -> Result<Vec<ObjectVersion>, String> {
+        self.read(|connection| list_versions(connection, entity))
+    }
+
+    /// 恢复会生成一个新版本，不删除之后的历史。
+    pub fn restore_version(&self, version_id: &str) -> Result<EntityRef, String> {
+        self.write(|connection| restore_version(connection, version_id))
     }
 
     /// 把字段里已有的文字改为引用，来自审计的建议。
     pub fn link_fields(&self, project_id: &str, links: &[ObjectRef]) -> Result<(), String> {
         self.write(|connection| {
-            links.iter().try_for_each(|link| {
-                set_link(
-                    connection,
-                    project_id,
-                    &link.source,
-                    &link.field,
-                    Some(&link.target),
-                )
-            })
+            links
+                .iter()
+                .try_for_each(|link| link_field(connection, project_id, link))
         })
     }
 
@@ -672,6 +671,22 @@ impl Studio {
             .map(|imported| imported.project)
     }
 
+    pub fn backups(&self) -> Result<Vec<Backup>, String> {
+        list_backups(&self.data_dir).map_err(|error| format!("读取备份失败：{error}"))
+    }
+
+    /// 全部项目回到备份时的内容；现在的资料会另存一份。
+    pub fn restore_backup(&self, name: &str) -> Result<(), String> {
+        let _idle = self
+            .executor
+            .try_lock()
+            .map_err(|_| "有任务正在运行，请等它结束后再恢复备份")?;
+        self.state.restore_backup(&self.data_dir, name)?;
+        self.state
+            .with_transaction(jobs::fail_interrupted_jobs)
+            .map(drop)
+    }
+
     // ---- 设置 ----
 
     pub fn provider_settings(&self) -> Result<Vec<AiProviderSettingsView>, String> {
@@ -726,13 +741,6 @@ impl Studio {
         action: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T, String> {
         self.state.with_transaction(action)
-    }
-}
-
-fn entity(entity_type: &str, entity_id: &str) -> EntityRef {
-    EntityRef {
-        entity_type: entity_type.into(),
-        entity_id: entity_id.into(),
     }
 }
 

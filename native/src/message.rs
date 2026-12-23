@@ -25,6 +25,8 @@ pub enum Msg {
     Revert,
     Delete,
     RestoreObject(EntityRef),
+    RestoreVersion(String),
+    RestoreBackup(String),
 
     /// 用这个对象替换正文里正在输入的 `@名称`。
     InsertMention(EntityRef),
@@ -118,6 +120,8 @@ impl Msg {
                 | Self::ImportFrom(_)
                 | Self::SaveAnswer(_)
                 | Self::LinkFields(_)
+                | Self::RestoreVersion(_)
+                | Self::RestoreBackup(_)
                 | Self::CloseWindow
         )
     }
@@ -136,6 +140,11 @@ impl Msg {
                 "清除密钥",
                 "密钥会从系统凭据中删除，需要重新填写才能使用。",
                 "清除",
+            ),
+            Self::RestoreBackup(_) => (
+                "用备份替换现在的资料",
+                "全部项目会回到备份时的内容。现在的资料会另存一份，仍可以恢复回来。",
+                "恢复备份",
             ),
             _ => return None,
         };
