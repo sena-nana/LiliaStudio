@@ -4,7 +4,7 @@ use nana_ui::{
     css,
     runtime::{
         view::{button, column, text_input, widget, EntityRef, IntoView, StorePath},
-        Activate, ConfirmDialog, Dialog, DialogToggled, LengthSpec, OverlayHost, PositionSpec,
+        ConfirmDialog, ConfirmIntent, Dialog, DialogToggled, LengthSpec, OverlayHost, PositionSpec,
         TextSubmitted,
     },
     ButtonKind,
@@ -109,14 +109,18 @@ fn confirming(ui: Ui) -> impl IntoView {
                 cx.dispatch_program_all(Msg::Confirm(false));
             }
         })
-        .cancel(action("取消", Msg::Confirm(false)))
+        // 弹窗把选择发给自己，两个按钮收不到点击。
+        .on_cx(|_, intent: &ConfirmIntent, cx| {
+            let accepted = matches!(intent, ConfirmIntent::Confirm { .. });
+            cx.dispatch_program_all(Msg::Confirm(accepted));
+        })
+        .cancel(button("取消"))
         .confirm(
             button(move || {
                 ui.confirmation
                     .get()
                     .map_or_else(String::new, |confirmation| confirmation.action.into())
             })
-            .kind(ButtonKind::Danger)
-            .on_cx(send::<_, Activate>(Msg::Confirm(true))),
+            .kind(ButtonKind::Danger),
         )
 }
