@@ -1,0 +1,274 @@
+//! 无头运行真实应用：同一套状态机、布局和渲染，只替换数据目录与 AI 网关。
+#![allow(dead_code)]
+
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use ameya_core::{
+    ai::{
+        gateway::{AiGateway, Embeddings},
+        openai_compatible::ChatMessage,
+        settings::{AiProviderKind, AiProviderSettingsDraft},
+    },
+    services::library::LibraryProjectSnapshot,
+    studio::{Preferences, Studio, ThemePreference},
+};
+use ameya_nana::{
+    app::{AmeyaApp, StudioSource},
+    secrets::InMemorySecretStore,
+    ui::Ui,
+};
+use nana_ui::{
+    host_desktop::RuntimeApplication,
+    platform::{InputModifiers, KeyState, WindowDescriptor, WindowId},
+};
+use nana_ui_devtools::{
+    agent::{AccessibilityDumpNode, Target},
+    headless::{headless_geometry, HeadlessHost, HeadlessOptions},
+    offscreen,
+};
+
+const WINDOW: WindowId = WindowId::PRIMARY;
+
+thread_local! {
+    static DIR: RefCell<PathBuf> = const { RefCell::new(PathBuf::new()) };
+}
+
+pub struct EchoGateway;
+
+impl AiGateway for EchoGateway {
+    fn chat(
+        &self,
+        _: AiProviderKind,
+        _: Vec<ChatMessage>,
+        _: &dyn Fn() -> bool,
+    ) -> Result<String, String> {
+        Ok("罗恩会**有条件地**信任北境：\n\n- 他欠艾琳一个人情\n- 粮道仍被王庭控制".into())
+    }
+
+    fn embed(&self, _: Vec<String>) -> Result<Embeddings, String> {
+        Err("未配置向量模型".into())
+    }
+
+    fn embedding_model(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+}
+
+pub fn open_studio(dir: &Path) -> Result<Studio, String> {
+    Studio::open_with_gateway(
+        dir.join("data"),
+        dir.join("config"),
+        Arc::new(InMemorySecretStore::default()),
+        Arc::new(EchoGateway),
+    )
+}
+
+pub struct TestSource;
+
+impl StudioSource for TestSource {
+    fn open() -> Result<Studio, String> {
+        DIR.with(|dir| open_studio(&dir.borrow()))
+    }
+}
+
+pub struct Bench {
+    host: HeadlessHost<RuntimeApplication<AmeyaApp<TestSource>>>,
+    pub dir: tempfile::TempDir,
+}
+
+impl Bench {
+    pub fn empty() -> Self {
+        Self::start(tempfile::tempdir().unwrap())
+    }
+
+    pub fn sample() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        open_studio(dir.path())
+            .unwrap()
+            .create_sample_project()
+            .unwrap();
+        Self::start(dir)
+    }
+
+    pub fn with_ai(theme: ThemePreference) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let studio = open_studio(dir.path()).unwrap();
+        studio.create_sample_project().unwrap();
+        studio
+            .save_provider_settings(AiProviderSettingsDraft {
+                kind: AiProviderKind::ClaudeCli,
+                base_url: None,
+                api_key: None,
+                clear_api_key: false,
+                chat_model: None,
+                embedding_model: None,
+                command_template: None,
+                enabled: true,
+            })
+            .unwrap();
+        studio
+            .save_preferences(&Preferences {
+                theme,
+                last_project_id: None,
+            })
+            .unwrap();
+        drop(studio);
+        Self::start(dir)
+    }
+
+    fn start(dir: tempfile::TempDir) -> Self {
+        DIR.with(|slot| *slot.borrow_mut() = dir.path().to_path_buf());
+        let gpu = offscreen::optional()
+            .expect("需要可用的图形适配器（CI 使用 lavapipe）")
+            .gpu;
+        let host = HeadlessHost::new(
+            gpu,
+            WindowDescriptor::new("Ameya"),
+            headless_geometry((1280.0, 800.0), 2.0),
+            HeadlessOptions::default(),
+        )
+        .unwrap();
+        let mut bench = Self { host, dir };
+        bench.settle();
+        bench
+    }
+
+    pub fn settle(&mut self) {
+        self.host
+            .turn_until_quiescent(Duration::from_millis(16), 24);
+    }
+
+    pub fn ui(&self) -> Ui {
+        self.host.program().state.ui()
+    }
+
+    pub fn library(&self) -> LibraryProjectSnapshot {
+        self.ui().library.get_untracked()
+    }
+
+    /// 绕开界面，直接读磁盘上的数据。
+    pub fn stored(&self) -> LibraryProjectSnapshot {
+        let studio = open_studio(self.dir.path()).unwrap();
+        let project = self.ui().project_id.get_untracked().unwrap();
+        studio.snapshot(&project).unwrap()
+    }
+
+    pub fn nodes(&self) -> Vec<AccessibilityDumpNode> {
+        self.host.accessibility(WINDOW)
+    }
+
+    pub fn sees(&self, text: &str) -> bool {
+        self.nodes().iter().any(|node| {
+            [&node.label, &node.value]
+                .into_iter()
+                .flatten()
+                .any(|value| value.contains(text))
+        })
+    }
+
+    pub fn dialog_open(&self) -> bool {
+        self.nodes().iter().any(|node| node.role == "dialog")
+    }
+
+    #[track_caller]
+    pub fn assert_sees(&self, text: &str) {
+        if !self.sees(text) {
+            let seen: Vec<_> = self
+                .nodes()
+                .into_iter()
+                .filter_map(|node| Some(format!("{}:{}", node.role, node.label.or(node.value)?)))
+                .collect();
+            panic!("界面上没有「{text}」，现有：{seen:#?}");
+        }
+    }
+
+    /// 点击第一个名称相符的可交互控件；列表行的名称以标题开头，后面是附注。
+    #[track_caller]
+    pub fn click(&mut self, label: &str) {
+        let nodes = self.nodes();
+        let interactive = |node: &&AccessibilityDumpNode| {
+            !matches!(node.role.as_str(), "text" | "generic" | "text-input") && !node.disabled
+        };
+        let named = |test: &dyn Fn(&str) -> bool| {
+            nodes
+                .iter()
+                .filter(interactive)
+                .find(|node| node.label.as_deref().is_some_and(test))
+                .map(|node| &node.bounds)
+        };
+        let Some(bounds) = named(&|name| name == label)
+            .or_else(|| named(&|name| name.starts_with(&format!("{label} "))))
+        else {
+            let names: Vec<_> = nodes
+                .iter()
+                .filter(interactive)
+                .map(|node| (&node.role, &node.label))
+                .collect();
+            panic!("没有可点击的「{label}」，现有：{names:?}");
+        };
+        let point = (
+            bounds.x + bounds.width / 2.0,
+            bounds.y + bounds.height / 2.0,
+        );
+        self.host.click(WINDOW, point).unwrap();
+        self.settle();
+    }
+
+    #[track_caller]
+    pub fn fill(&mut self, label: &str, value: &str) {
+        let node = self
+            .nodes()
+            .into_iter()
+            .find(|node| node.label.as_deref() == Some(label) && node.role.starts_with("text-"))
+            .unwrap_or_else(|| panic!("没有名为「{label}」的输入框"));
+        let target = Target {
+            node: Some(node.id),
+            ..Target::default()
+        };
+        self.host.set_value(WINDOW, &target, value).unwrap();
+        self.settle();
+    }
+
+    pub fn press(&mut self, key: &str, ctrl: bool) {
+        let modifiers = InputModifiers {
+            control: ctrl,
+            ..InputModifiers::default()
+        };
+        for state in [KeyState::Pressed, KeyState::Released] {
+            self.host
+                .key(WINDOW, (key, key), state, false, modifiers, None)
+                .unwrap();
+        }
+        self.settle();
+    }
+
+    pub fn type_text(&mut self, text: &str) {
+        self.host.type_text(WINDOW, text).unwrap();
+        self.settle();
+    }
+
+    #[track_caller]
+    pub fn wait(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(self) {
+            assert!(Instant::now() < deadline, "等待超时：{what}");
+            std::thread::sleep(Duration::from_millis(20));
+            self.settle();
+        }
+    }
+
+    pub fn screenshot(&mut self, path: &Path) {
+        self.host
+            .screenshot_png(WINDOW, [0.0, 0.0, 0.0, 1.0], path)
+            .unwrap();
+    }
+
+    pub fn host(&mut self) -> &mut HeadlessHost<RuntimeApplication<AmeyaApp<TestSource>>> {
+        &mut self.host
+    }
+}

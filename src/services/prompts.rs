@@ -135,6 +135,14 @@ pub fn save_prompt_template(
     }
 }
 
+pub fn delete_prompt_template(connection: &Connection, id: &str) -> rusqlite::Result<()> {
+    let affected = connection.execute(
+        "DELETE FROM prompt_templates WHERE id = ?1 AND built_in = 0",
+        params![id],
+    )?;
+    ensure_template_was_updated(affected)
+}
+
 pub fn preview_prompt_template(request: PromptTemplatePreviewRequest) -> PromptTemplatePreview {
     let mut prompt = String::with_capacity(request.template.len());
     let mut missing_variables = Vec::new();
@@ -215,7 +223,10 @@ fn insert_builtin_prompt_template(
     Ok(())
 }
 
-fn require_prompt_template(connection: &Connection, id: &str) -> rusqlite::Result<PromptTemplate> {
+pub fn require_prompt_template(
+    connection: &Connection,
+    id: &str,
+) -> rusqlite::Result<PromptTemplate> {
     get_prompt_template(connection, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
 }
 

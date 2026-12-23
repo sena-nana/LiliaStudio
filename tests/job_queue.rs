@@ -1,13 +1,13 @@
 use ameya_core::{
     db::{connection::open_memory_database, migrations::run_migrations},
     services::jobs::{
-        append_job_log, cancel_job, complete_job_success, create_queued_job, current_running_job,
-        fail_job, list_job_logs, mark_job_running, retry_job, AiJobDraft,
+        append_job_log, cancel_job, complete_job_success, create_queued_job, fail_job,
+        list_job_logs, mark_job_running, retry_job, AiJobDraft,
     },
 };
 
 #[test]
-fn job_queue_tracks_status_lifecycle_and_current_running_job() {
+fn job_queue_tracks_status_lifecycle() {
     let mut connection = open_memory_database().expect("memory db");
     run_migrations(&mut connection).expect("migrations");
     let job = create_queued_job(&connection, draft()).expect("queued job");
@@ -18,22 +18,12 @@ fn job_queue_tracks_status_lifecycle_and_current_running_job() {
     let running = mark_job_running(&connection, &job.id).expect("running job");
     assert_eq!(running.status, "running");
     assert!(running.started_at.is_some());
-    assert_eq!(
-        current_running_job(&connection)
-            .expect("current job")
-            .expect("running")
-            .id,
-        job.id
-    );
 
     let completed =
         complete_job_success(&connection, &job.id, "结构化结果".into()).expect("completed job");
     assert_eq!(completed.status, "succeeded");
     assert_eq!(completed.output_text, "结构化结果");
     assert!(completed.finished_at.is_some());
-    assert!(current_running_job(&connection)
-        .expect("current job")
-        .is_none());
 }
 
 #[test]
@@ -110,5 +100,6 @@ fn draft() -> AiJobDraft {
         provider_kind: "codexCli".into(),
         job_type: "logicAudit".into(),
         input_summary: "审计角色行为".into(),
+        input_json: String::new(),
     }
 }

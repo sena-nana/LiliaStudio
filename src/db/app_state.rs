@@ -29,4 +29,17 @@ impl AppState {
             .map_err(|_| "database lock is poisoned".to_string())?;
         action(&connection).map_err(|error| error.to_string())
     }
+
+    /// 在单个事务里执行 `action`；返回错误时整体回滚。
+    pub fn with_transaction<T>(
+        &self,
+        action: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, String> {
+        self.with_database(|connection| {
+            let transaction = connection.unchecked_transaction()?;
+            let value = action(&transaction)?;
+            transaction.commit()?;
+            Ok(value)
+        })
+    }
 }

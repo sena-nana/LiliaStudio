@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use super::shared::{new_id, now};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub struct EntityRef {
     pub entity_type: String,
@@ -111,6 +111,14 @@ impl<'a> RelationRepository<'a> {
         self.connection.execute(
             "UPDATE relations SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1",
             params![id, timestamp],
+        )?;
+        Ok(())
+    }
+
+    pub fn restore(&self, id: &str) -> rusqlite::Result<()> {
+        self.connection.execute(
+            "UPDATE relations SET deleted_at = NULL, updated_at = ?2 WHERE id = ?1",
+            params![id, now()],
         )?;
         Ok(())
     }

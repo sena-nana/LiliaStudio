@@ -85,9 +85,7 @@ fn claude_prompt_uses_rendered_template_and_parses_json_result() {
     let requests = runner.requests();
     assert_eq!(requests[1].program, "claude");
     assert_eq!(requests[1].args[0], "-p");
-    assert!(requests[1]
-        .args
-        .contains(&"Return the word ok.".to_string()));
+    assert_eq!(requests[1].stdin.as_deref(), Some("Return the word ok."));
 }
 
 #[test]

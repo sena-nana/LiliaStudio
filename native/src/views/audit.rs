@@ -1,82 +1,132 @@
-//! 规则审计：运行样例审计 → 冲突报告 + 修复建议（与 Tauri 版样例一致）。
+//! 审计：按严重程度分组列出问题，每条都能直接打开相关对象。
 
-use nana_ui::runtime::view::Store;
-use nana_ui::runtime::view::{column, dynamic, row, text, widget, IntoView};
-use nana_ui::runtime::{Activate, Card, EmptyState};
+use std::sync::Arc;
 
-use crate::state::{AppMessage, AppState, AppStateStoreFields, AuditStateStoreFields};
+use ameya_core::services::audit::{AuditIssue, AuditSeverity};
+use nana_ui::{
+    css, icons_tabler as tabler,
+    runtime::{
+        view::{
+            action_menu_item, column, computed, each, empty_state, settings_row, when, widget,
+            IntoView, SettingsRowElExt,
+        },
+        ActionMenu, Activate, PopoverAlignment,
+    },
+    ButtonKind,
+};
 
-pub fn page(app: Store<AppState>) -> impl IntoView {
-    column().children((
-        text("规则审计"),
-        run_card(app.clone()),
-        conflicts_card(app.clone()),
-        repairs_card(app),
+use super::{centered, group, page_column, page_title, row_action, Msg};
+use crate::ui::{send, Ui};
+
+const LEVELS: [(AuditSeverity, &str); 3] = [
+    (AuditSeverity::Conflict, "冲突"),
+    (AuditSeverity::Warning, "提醒"),
+    (AuditSeverity::Hint, "建议"),
+];
+
+pub fn page(ui: Ui) -> impl IntoView {
+    let empty = move || ui.issues.with(Vec::is_empty);
+    column().css(css! { width: 100%; height: 100%; }).children((
+        when(empty, || {
+            centered(
+                empty_state("没有发现问题")
+                    .message(Some(Arc::from(
+                        "规则冲突、断开的引用和未补全的设定会出现在这里，保存后立即重新检查。",
+                    )))
+                    .icon(tabler::SHIELD_CHECK),
+            )
+        }),
+        when(
+            move || !empty(),
+            move || {
+                page_column((
+                    page_title("审计", ()),
+                    LEVELS
+                        .map(|(severity, name)| level(ui, severity, name))
+                        .into_iter()
+                        .collect::<Vec<_>>(),
+                ))
+            },
+        )
+        .grow(),
     ))
 }
 
-/// 运行样例审计：固定两条「月光金属」状态事实（与 Tauri 版一致）。
-fn run_card(app: Store<AppState>) -> impl IntoView {
-    let run = nana_ui::runtime::view::button("运行样例审计")
-        .on_cx(|_, _: &Activate, cx| cx.dispatch_program_all(AppMessage::LoadAudit));
-    let error = dynamic(app.audit().error(), |error| {
-        error.as_ref().map(|error| text(error.clone()))
-    });
-    widget(Card::new().title("样例审计")).children(column().children((
-        text("样例事实：月光金属在第三纪·北方同时为固态与液态（互斥公理冲突）。"),
-        row().children((run, error)),
-    )))
-}
-
-fn conflict_type_label(value: &str) -> &str {
-    match value {
-        "mutually_exclusive_axioms" => "互斥公理",
-        _ => value,
-    }
-}
-
-/// 冲突列表：每条含类型与说明。
-fn conflicts_card(app: Store<AppState>) -> impl IntoView {
-    let body = dynamic(app.audit().conflicts(), |conflicts| {
-        if conflicts.is_empty() {
-            widget(EmptyState::new("没有检测到冲突"))
-                .message("点击「运行样例审计」检查公理一致性。")
-                .into_any()
-        } else {
-            let rows = conflicts
+fn level(ui: Ui, severity: AuditSeverity, name: &'static str) -> impl IntoView {
+    let issues = computed(move || {
+        ui.issues.with(|issues| {
+            issues
                 .iter()
-                .map(|conflict| {
-                    text(format!(
-                        "· [{}] {}（涉及事实：{}）",
-                        conflict_type_label(&conflict.conflict_type),
-                        conflict.message,
-                        conflict.fact_ids.join("、")
-                    ))
-                })
-                .collect::<Vec<_>>();
-            column().children(rows).into_any()
-        }
+                .filter(|issue| issue.severity == severity)
+                .cloned()
+                .collect::<Vec<AuditIssue>>()
+        })
     });
-    widget(Card::new().title("冲突报告")).children(body)
+    when(
+        move || issues.with(|issues| !issues.is_empty()),
+        move || {
+            group(
+                move || format!("{name} {}", issues.with(Vec::len)),
+                (),
+                each(
+                    issues,
+                    |issue| {
+                        let targets: Vec<_> = issue
+                            .targets
+                            .iter()
+                            .map(|target| (target.entity.clone(), target.title.clone()))
+                            .collect();
+                        (
+                            issue.key.clone(),
+                            issue.title.clone(),
+                            issue.detail.clone(),
+                            targets,
+                        )
+                    },
+                    issue,
+                ),
+            )
+        },
+    )
 }
 
-/// 修复建议：跟随第一条冲突生成。
-fn repairs_card(app: Store<AppState>) -> impl IntoView {
-    let body = dynamic(app.audit().repairs(), |repairs| {
-        if repairs.is_empty() {
-            None
-        } else {
-            let rows = repairs
-                .iter()
-                .map(|repair| {
-                    text(format!(
-                        "· {}：{}（影响：{}）",
-                        repair.title, repair.description, repair.impact
-                    ))
-                })
-                .collect::<Vec<_>>();
-            Some(column().children(rows))
+fn issue(issue: AuditIssue) -> impl IntoView {
+    let hint = std::iter::once(issue.detail)
+        .chain(issue.suggestions)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            if line.ends_with('。') {
+                line
+            } else {
+                line + "。"
+            }
+        })
+        .collect::<String>();
+    let mut targets = issue.targets;
+    let open = match targets.len() {
+        0 => ().into_any(),
+        1 => {
+            let target = targets.remove(0);
+            row_action(format!("打开 {}", target.title), Msg::Open(target.entity)).into_any()
         }
-    });
-    widget(Card::new().title("修复建议")).children(body)
+        _ => widget(
+            ActionMenu::new()
+                .picker_trigger(None, "打开")
+                .trigger_kind(ButtonKind::Subtle)
+                .alignment(PopoverAlignment::End),
+        )
+        .children(
+            targets
+                .into_iter()
+                .map(|target| {
+                    action_menu_item(Arc::<str>::from(target.title))
+                        .on_cx(send::<_, Activate>(Msg::Open(target.entity)))
+                })
+                .collect::<Vec<_>>(),
+        )
+        .into_any(),
+    };
+    settings_row(Arc::<str>::from(issue.title))
+        .hint((!hint.is_empty()).then(|| Arc::from(hint)))
+        .control(open)
 }

@@ -69,8 +69,11 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      - name: Verify Rust workspace
-        run: cargo test --workspace
+      - name: Verify core and UI unit tests
+        run: cargo test -p ameya-core -p ameya-nana --lib --bins --locked
+
+      - name: Verify core integration tests
+        run: cargo test -p ameya-core --locked
 
   publish-windows:
     name: Publish Windows bundle
@@ -98,8 +101,8 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      - name: Build NanaUI Windows host
-        run: cargo build --manifest-path native/Cargo.toml --release --features nana-runtime
+      - name: Build Ameya desktop app
+        run: cargo build -p ameya-nana --release --locked
 
       - name: Publish NanaUI bundle
         uses: softprops/action-gh-release@v2

@@ -8,7 +8,7 @@ use ameya_core::{
         relation::{EntityRef, RelationDraft, RelationRepository},
     },
     services::{
-        import_export::{export_project, import_project},
+        import_export::{export_project, import_project, ARCHIVE_VERSION},
         rag::{index_project_chunks, upsert_embedding},
         search::{search_project, semantic_search_results, SearchFilter},
     },
@@ -391,7 +391,7 @@ fn export_and_import_project_creates_a_new_project_copy() {
         .unwrap();
 
     let archive = export_project(&connection, &project.id).unwrap();
-    assert_eq!(archive.version, 2);
+    assert_eq!(archive.version, ARCHIVE_VERSION);
     let imported = import_project(&connection, archive).unwrap();
 
     assert_ne!(imported.project.id, project.id);

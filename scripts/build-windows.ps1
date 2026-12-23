@@ -1,2 +1,2 @@
-# Build the NanaUI native Windows host.
-cargo build --workspace --release --features nana-runtime
+# 构建 Ameya 桌面应用，产物为 target/release/ameya-nana.exe。
+cargo build -p ameya-nana --release --locked

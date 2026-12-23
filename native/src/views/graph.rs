@@ -1,533 +1,381 @@
-//! 关系图谱页（§1.5）。GraphCanvas 同心环布局：中心 1 + 每环 12，
-//! 半径百分比 18 + 12×环号（上限 40%），画布节点上限 40，超出进侧栏。
-//! 聚焦对象居中（索引 0）；画布整体随过滤/聚焦变化重建（应用拥有 model）。
+//! 图谱：资料与关系的画布，选中的对象在右侧面板里展开。
 
-use ameya_core::domain::{
-    axiom::Axiom,
-    character::Character,
-    entry::Entry,
-    event::Event,
-    relation::{EntityRef, Relation},
-};
-use nana_ui::runtime::view::Store;
-use nana_ui::runtime::view::{
-    button, column, computed, dynamic, empty_state, list_item, row, text, widget, AnyView,
-    IntoView, StorePath,
-};
-use nana_ui::runtime::Stack;
-use nana_ui::runtime::{Activate, Card, Select, SelectChanged, SelectOption};
-use nana_ui::runtime::{GraphCanvas, GraphCanvasEvent};
+use std::sync::Arc;
+
+use ameya_core::domain::relation::EntityRef;
 use nana_ui::{
-    GraphEdge, GraphEndpoint, GraphModel, GraphNode, GraphNodeId, GraphPoint, GraphPort,
-    GraphPortKind, GraphPortSide, GraphSelection, GraphSize, GraphViewport,
+    css, icons_tabler as tabler,
+    runtime::{
+        view::{
+            button, callout, chip, column, computed, each, empty_state, row, signal, switch, when,
+            widget, ChipElExt, IntoView,
+        },
+        Activate, GraphCanvas, GraphCanvasEvent, Icons, LengthSpec, SemanticColorRole, SizeChanged,
+        StatusTone,
+    },
+    theme::space,
+    ButtonKind, GraphEdge, GraphEdgeMarker, GraphEdgeRouting, GraphEndpoint, GraphModel, GraphNode,
+    GraphPoint, GraphPort, GraphPortKind, GraphPortSide, GraphSelection, GraphSize, GraphViewport,
 };
 
-use crate::state::{
-    AppMessage, AppState, AppStateStoreFields, Collection, GraphStateStoreFields,
-    LibraryStateStoreFields, ObjectRef, ProjectsStateStoreFields,
+use super::{action, captioned, centered, list_row, muted, quiet, title, Msg};
+use crate::{
+    graph_layout::layout,
+    ui::{entity_key, objects, parse_entity, send, title_of, Kind, Ui},
 };
 
-/// 画布最多绘制的节点数；超出的实体进侧栏「画布外节点」列表。
-const CANVAS_NODE_CAP: usize = 40;
-/// 世界坐标 = Tauri 百分比布局 ×（横向 9.6 / 纵向 5.6），默认视口下一屏可见。
-const WORLD_SCALE_X: f32 = 9.6;
-const WORLD_SCALE_Y: f32 = 5.6;
-/// 画布高度；缩放常量在 crate::state::GRAPH_CANVAS_ZOOM（store 默认视口用）。
-const CANVAS_HEIGHT: f32 = 440.0;
+/// 再多就无法辨认，超出时提示用户缩小范围。
+const NODE_LIMIT: usize = 160;
+const LEFT: &str = "left";
+const RIGHT: &str = "right";
+const NODE_WIDTH: f32 = 148.0;
+const NODE_HEIGHT: f32 = 32.0;
+const FIT_PADDING: f32 = 48.0;
 
-pub fn page(app: Store<AppState>) -> impl IntoView {
-    let toolbar = toolbar(app.clone());
-    let body = graph_body(app.clone());
-    let error = {
-        let path = app.library().error();
-        dynamic(path, move |error: &Option<String>| {
-            error
-                .as_ref()
-                .map(|message| text(format!("图谱错误：{message}")))
-        })
-    };
-    column()
-        .gap(12.0)
-        .children((text("关系邻域"), toolbar, error, body))
+#[derive(Clone, PartialEq, Default)]
+struct Scene {
+    nodes: Vec<(String, Kind, String)>,
+    edges: Vec<Link>,
+    hidden: usize,
 }
 
-fn toolbar(app: Store<AppState>) -> impl IntoView {
-    let graph = app.graph();
-    let library = app.library();
-    let relation_types = {
-        let relations = library.relations();
-        let relation_filter = graph.relation_filter();
-        computed(move || (relations.get(), relation_filter.get()))
-    };
-    let relation_select = dynamic(relation_types, move |(relations, current)| {
-        let mut types: Vec<String> = relations
-            .iter()
-            .map(|relation| relation.relation_type.clone())
-            .collect();
-        types.sort();
-        types.dedup();
-        let mut options = vec![SelectOption::new("", "全部关系")];
-        options.extend(
-            types
+#[derive(Clone, PartialEq)]
+struct Link {
+    id: String,
+    source: usize,
+    target: usize,
+    directed: bool,
+}
+
+pub fn page(ui: Ui) -> impl IntoView {
+    let scene = computed(move || scene(ui));
+    let positions = computed(move || {
+        scene.with(|scene| {
+            let edges: Vec<_> = scene
+                .edges
                 .iter()
-                .map(|kind| SelectOption::new(kind.clone(), kind.clone())),
-        );
-        {
-            let mut select = Select::new(select_value(current))
-                .options(options)
-                .label("关系类型");
-            std::sync::Arc::make_mut(&mut select.style.layout).width =
-                Some(nana_ui::runtime::LengthSpec::Px(220.0));
-            widget(select)
-        }
-        .on_cx(move |_, event: &SelectChanged, cx| {
-            cx.dispatch_program_all(AppMessage::GraphRelationFilterChanged(
-                event.value.to_string(),
-            ))
+                .map(|edge| (edge.source, edge.target))
+                .collect();
+            layout(scene.nodes.len(), &edges)
         })
     });
-    let entity_types = {
-        let relations = library.relations();
-        let entity_filter = graph.entity_filter();
-        computed(move || (relations.get(), entity_filter.get()))
-    };
-    let entity_select = dynamic(entity_types, move |(relations, current)| {
-        let mut types: Vec<String> = relations
-            .iter()
-            .flat_map(|relation| {
-                [
-                    relation.source.entity_type.clone(),
-                    relation.target.entity_type.clone(),
-                ]
-            })
-            .collect();
-        types.sort();
-        types.dedup();
-        let mut options = vec![SelectOption::new("", "全部实体")];
-        options.extend(
-            types
-                .iter()
-                .map(|kind| SelectOption::new(kind.clone(), entity_type_label(kind).to_string())),
-        );
-        {
-            let mut select = Select::new(select_value(current))
-                .options(options)
-                .label("实体类型");
-            std::sync::Arc::make_mut(&mut select.style.layout).width =
-                Some(nana_ui::runtime::LengthSpec::Px(220.0));
-            widget(select)
-        }
-        .on_cx(move |_, event: &SelectChanged, cx| {
-            cx.dispatch_program_all(AppMessage::GraphEntityFilterChanged(
-                event.value.to_string(),
-            ))
-        })
-    });
-    let clear_focus = {
-        let path = app.graph().focus();
-        dynamic(path, move |focus: &Option<String>| {
-            button("清除聚焦")
-                .disabled(focus.is_none())
-                .on_cx(move |_, _: &Activate, cx| {
-                    cx.dispatch_program_all(AppMessage::GraphFocusChanged(None))
+    let model = computed(move || scene.with(|scene| model(ui, scene, &positions.get())));
+    let empty = move || scene.with(|scene| scene.nodes.is_empty());
+    let kinds: Vec<_> = Kind::ALL
+        .into_iter()
+        .map(|kind| {
+            chip(kind.label())
+                .selected(move || ui.graph_kinds.with(|kinds| kinds.contains(&kind)))
+                .on(move |_: &Activate| {
+                    ui.graph_kinds.update(|kinds| {
+                        if let Some(index) = kinds.iter().position(|item| *item == kind) {
+                            kinds.remove(index);
+                        } else {
+                            kinds.push(kind);
+                        }
+                    });
+                    ui.graph_viewport.set(None);
                 })
-        })
-    };
-    let reset_view = button("重置视图")
-        .on_cx(|_, _: &Activate, cx| cx.dispatch_program_all(AppMessage::GraphViewportReset));
-    widget(Stack::fill_row(8.0)).children((relation_select, entity_select, clear_focus, reset_view))
-}
-
-fn graph_body(app: Store<AppState>) -> impl IntoView {
-    let graph = app.graph();
-    let library = app.library();
-    let projects = app.projects();
-    let state = {
-        let relations = library.relations();
-        let entries = library.entries();
-        let characters = library.characters();
-        let events = library.events();
-        let axioms = library.axioms();
-        let relation_filter = graph.relation_filter();
-        let entity_filter = graph.entity_filter();
-        let focus = graph.focus();
-        let viewport = graph.viewport();
-        let active_id = projects.active_id();
-        computed(move || {
-            (
-                active_id.get(),
-                relations.get(),
-                (entries.get(), characters.get(), events.get(), axioms.get()),
-                relation_filter.get(),
-                entity_filter.get(),
-                focus.get(),
-                viewport.get(),
-            )
-        })
-    };
-    let body = dynamic(state, move |payload| {
-        let (
-            active_id,
-            relations,
-            (entries, characters, events, axioms),
-            relation_filter,
-            entity_filter,
-            focus,
-            viewport,
-        ) = payload;
-        if active_id.is_none() {
-            return empty_state("未选择项目")
-                .message("先选择一个项目，再查看它的关系图谱。")
-                .into_any();
-        }
-        let filtered: Vec<&Relation> = relations
-            .iter()
-            .filter(|relation| {
-                relation_filter.is_empty() || relation.relation_type == *relation_filter
-            })
-            .filter(|relation| {
-                entity_filter.is_empty()
-                    || relation.source.entity_type == *entity_filter
-                    || relation.target.entity_type == *entity_filter
-            })
-            .collect();
-        if filtered.is_empty() {
-            return empty_state("暂无匹配关系")
-                .message("调整过滤条件，或在对象工作台里创建关系。")
-                .into_any();
-        }
-        let entities = graph_entities(&filtered);
-        let titles: Vec<(String, String)> = entities
-            .iter()
-            .map(|entity| {
-                (
-                    entity_key(entity),
-                    entity_title(entity, &entries, &characters, &events, &axioms),
-                )
-            })
-            .collect();
-        let main = canvas_column(&entities, &titles, &filtered, focus.as_deref(), *viewport);
-        let sidebar = sidebar_column(&filtered, &entities, &titles, focus.as_deref());
-        row().gap(12.0).children((main, sidebar)).into_any()
-    });
-    body
-}
-
-/// 参与过滤后边集的实体，按出现顺序去重。
-fn graph_entities(relations: &[&Relation]) -> Vec<EntityRef> {
-    let mut entities: Vec<EntityRef> = Vec::new();
-    for relation in relations {
-        for entity in [&relation.source, &relation.target] {
-            if !entities.iter().any(|seen| {
-                seen.entity_type == entity.entity_type && seen.entity_id == entity.entity_id
-            }) {
-                entities.push(entity.clone());
-            }
-        }
-    }
-    entities
-}
-
-fn entity_key(entity: &EntityRef) -> String {
-    format!("{}:{}", entity.entity_type, entity.entity_id)
-}
-
-/// 画布节点 id 与实体键同构（type:id）；标题查四张实体表，查不到回退 id。
-fn entity_title(
-    entity: &ameya_core::domain::relation::EntityRef,
-    entries: &[Entry],
-    characters: &[Character],
-    events: &[Event],
-    axioms: &[Axiom],
-) -> String {
-    match entity.entity_type.as_str() {
-        "entry" => entries
-            .iter()
-            .find(|item| item.id == entity.entity_id)
-            .map(|item| item.title.clone())
-            .unwrap_or_else(|| entity.entity_id.clone()),
-        "character" => characters
-            .iter()
-            .find(|item| item.id == entity.entity_id)
-            .map(|item| item.name.clone())
-            .unwrap_or_else(|| entity.entity_id.clone()),
-        "event" => events
-            .iter()
-            .find(|item| item.id == entity.entity_id)
-            .map(|item| item.title.clone())
-            .unwrap_or_else(|| entity.entity_id.clone()),
-        "axiom" => axioms
-            .iter()
-            .find(|item| item.id == entity.entity_id)
-            .map(|item| item.subject.clone())
-            .unwrap_or_else(|| entity.entity_id.clone()),
-        _ => entity.entity_id.clone(),
-    }
-}
-
-/// Tauri 同心环布局（src/domain/relationGraph.ts layoutPoint）：
-/// 每环 12 个，半径 = min(40, 18 + 12×环号) 百分比，再按画布纵横比缩放为
-/// 世界坐标。与 Tauri 的一处偏差：索引 0 取精确圆心（任务要求聚焦对象居中；
-/// Tauri 原式对 ring 0 也套半径 18，中心节点悬在圆心上方）。
-fn layout_point(index: usize, total: usize) -> GraphPoint {
-    const CENTER_X: f32 = 50.0 * WORLD_SCALE_X;
-    const CENTER_Y: f32 = 50.0 * WORLD_SCALE_Y;
-    if total <= 1 || index == 0 {
-        return GraphPoint::new(CENTER_X, CENTER_Y);
-    }
-    let ring = if index == 0 { 0 } else { (index + 11) / 12 };
-    let ring_start = if ring == 0 { 0 } else { 1 + (ring - 1) * 12 };
-    let ring_size = if ring == 0 {
-        1
-    } else {
-        std::cmp::min(12, total.saturating_sub(ring_start)).max(1)
-    };
-    let angle = (index - ring_start) as f32 / ring_size as f32 * std::f32::consts::TAU
-        - std::f32::consts::FRAC_PI_2;
-    let radius = 40.0_f32.min(18.0 + ring as f32 * 12.0);
-    GraphPoint::new(
-        (50.0 + angle.cos() * radius) * WORLD_SCALE_X,
-        (50.0 + angle.sin() * radius) * WORLD_SCALE_Y,
-    )
-}
-
-/// 画布主体：GraphCanvas（默认 StandardVisual 绘制，无需宿主注册渲染器）。
-/// 选中/空选 → 既有 GraphFocusChanged；平移/缩放 → GraphViewportChanged
-/// （受控视口：过滤/聚焦重建画布时回传 store 中的视口，不重置用户视角）。
-fn canvas_column(
-    entities: &[EntityRef],
-    titles: &[(String, String)],
-    relations: &[&Relation],
-    focus: Option<&str>,
-    viewport: GraphViewport,
-) -> AnyView {
-    // focus 存的是 entity id（与 app.rs 既有臂/侧栏过滤一致）；
-    // 画布节点 id 是 type:id 键，边界处双向换算，不改消息契约。
-    let focus_key: Option<String> = focus.and_then(|entity_id| {
-        entities
-            .iter()
-            .find(|entity| entity.entity_id == entity_id)
-            .map(entity_key)
-    });
-    let mut ordered: Vec<(&String, &String)> =
-        titles.iter().map(|item| (&item.0, &item.1)).collect();
-    if let Some(focus_key) = focus_key.as_deref() {
-        // 聚焦对象提到索引 0（画布中心），其余保持插入顺序（稳定排序）。
-        ordered.sort_by_key(|(key, _)| key.as_str() != focus_key);
-    }
-    let drawn: Vec<(&String, &String)> = ordered.into_iter().take(CANVAS_NODE_CAP).collect();
-    let overflow: Vec<&(String, String)> = titles
-        .iter()
-        .filter(|(key, _)| !drawn.iter().any(|(drawn_key, _)| *drawn_key == key))
-        .collect();
-    let drawn_keys: Vec<&str> = drawn.iter().map(|(key, _)| key.as_str()).collect();
-    let mut nodes: Vec<GraphNode> = Vec::with_capacity(drawn.len());
-    for (index, (key, title)) in drawn.iter().enumerate() {
-        let position = layout_point(index, drawn.len());
-        nodes.push(
-            GraphNode::new(
-                key.as_str(),
-                title.as_str(),
-                position,
-                GraphSize::new(132.0, 30.0),
-            )
-            .with_port(GraphPort::new(
-                "in",
-                "关联",
-                GraphPortKind::Input,
-                GraphPortSide::Left,
-            ))
-            .with_port(GraphPort::new(
-                "out",
-                "关联",
-                GraphPortKind::Output,
-                GraphPortSide::Right,
-            )),
-        );
-    }
-    let edges: Vec<GraphEdge> = relations
-        .iter()
-        .filter_map(|relation| {
-            let source_key = entity_key(&relation.source);
-            let target_key = entity_key(&relation.target);
-            let drawable = drawn_keys.contains(&source_key.as_str())
-                && drawn_keys.contains(&target_key.as_str());
-            drawable.then(|| {
-                GraphEdge::new(
-                    relation.id.clone(),
-                    GraphEndpoint::new(source_key, "out"),
-                    GraphEndpoint::new(target_key, "in"),
-                )
-            })
         })
         .collect();
-    let model = GraphModel::new(nodes, edges).unwrap_or_default();
-    let selection = focus_key.as_deref().and_then(|key| {
-        drawn_keys
-            .contains(&key)
-            .then(|| GraphSelection::Node(GraphNodeId::new(key)))
-    });
-    let canvas = widget(
-        GraphCanvas::new("ameya-graph", model)
-            .label("关系图谱")
-            .viewport(viewport)
-            .selection(selection),
-    )
-    .on_cx(move |_, event: &GraphCanvasEvent, cx| {
-        let entity_id = |node: &str| {
-            node.split_once(':')
-                .map(|(_, id)| id.to_string())
-                .unwrap_or_else(|| node.to_string())
-        };
-        match event {
-            GraphCanvasEvent::SelectionChanged(Some(GraphSelection::Node(id))) => {
-                cx.dispatch_program_all(AppMessage::GraphFocusChanged(Some(entity_id(id.as_str()))))
-            }
-            GraphCanvasEvent::SelectionChanged(Some(GraphSelection::Port { node, .. })) => cx
-                .dispatch_program_all(AppMessage::GraphFocusChanged(Some(entity_id(
-                    node.as_str(),
-                )))),
-            GraphCanvasEvent::SelectionChanged(None) => {
-                cx.dispatch_program_all(AppMessage::GraphFocusChanged(None))
-            }
-            GraphCanvasEvent::ViewportChanged(next) => {
-                cx.dispatch_program_all(AppMessage::GraphViewportChanged(*next))
-            }
-            _ => {}
-        }
-    });
-    let canvas_card = widget(Card::new().title("关系图").height(CANVAS_HEIGHT)).children(canvas);
-    if overflow.is_empty() {
-        return canvas_card.into_any();
-    }
     column()
-        .gap(12.0)
-        .children((canvas_card, overflow_card(&overflow)))
-        .into_any()
-}
-
-fn overflow_card(overflow: &[&(String, String)]) -> AnyView {
-    let rows = overflow
-        .iter()
-        .map(|(key, title)| {
-            let key = key.clone();
-            list_item(title.clone())
-                .detail(key.clone())
-                .on_cx(move |_, _: &Activate, cx| {
-                    cx.dispatch_program_all(AppMessage::GraphFocusChanged(Some(key.clone())))
-                })
-        })
-        .collect::<Vec<_>>();
-    widget(Card::new().title("画布外节点"))
-        .children(column().gap(2.0).children(rows))
-        .into_any()
-}
-
-fn sidebar_column(
-    relations: &[&Relation],
-    entities: &[EntityRef],
-    titles: &[(String, String)],
-    focus: Option<&str>,
-) -> AnyView {
-    let visible: Vec<&&Relation> = match focus {
-        Some(focus_id) => relations
-            .iter()
-            .filter(|relation| {
-                relation.source.entity_id == focus_id || relation.target.entity_id == focus_id
-            })
-            .collect(),
-        None => relations.iter().collect(),
-    };
-    let edge_rows = visible
-        .iter()
-        .map(|relation| {
-            let id = relation.id.clone();
-            list_item(relation.relation_type.clone())
-                .detail(format!(
-                    "{} {} {}",
-                    relation.source.entity_id,
-                    if relation.directed { "→" } else { "—" },
-                    relation.target.entity_id
-                ))
-                .on_cx(move |_, _: &Activate, cx| {
-                    cx.dispatch_program_all(AppMessage::OpenObjectInWorkbench(ObjectRef {
-                        kind: Collection::Relation,
-                        id: id.clone(),
-                    }))
-                })
-        })
-        .collect::<Vec<_>>();
-    let edges_card = widget(Card::new().title("真实关系")).children(column().gap(6.0).children((
-        text(format!(
-            "{} 条边 · {} 个节点（画布 {} 个）",
-            visible.len(),
-            entities.len(),
-            titles.len().min(CANVAS_NODE_CAP)
-        )),
-        column().gap(2.0).children(edge_rows),
-    )));
-    let focus_card = match focus {
-        Some(focus_id) => {
-            let title = titles
-                .iter()
-                .find(|(key, _)| key.rsplit_once(':').map(|(_, id)| id) == Some(focus_id))
-                .map(|(_, title)| title.clone())
-                .unwrap_or_else(|| focus_id.to_string());
-            let kind = entities
-                .iter()
-                .find(|entity| entity.entity_id == focus_id)
-                .and_then(|entity| collection_from_entity_type(&entity.entity_type));
-            let editor = if let Some(kind) = kind {
-                button("编辑对象").on_cx({
-                    let focus_id = focus_id.to_string();
-                    move |_, _: &Activate, cx| {
-                        cx.dispatch_program_all(AppMessage::OpenObjectInWorkbench(ObjectRef {
-                            kind,
-                            id: focus_id.clone(),
+        .css(css! { width: 100%; height: 100%; })
+        .children((
+            row()
+                .css(css! { gap: theme(space-xs); align-items: center; width: 100%; flex-shrink: 0; padding: theme(space-md) theme(space-xxxl); })
+                .children((
+                    kinds,
+                    column().css(css! { flex-grow: 1; }),
+                    switch("只看邻域")
+                        .width(Some(LengthSpec::Px(148.0)))
+                        .model(ui.graph_nearby)
+                        .disabled(move || ui.graph_focus.with(Option::is_none)),
+                    button("适应画布")
+                        .kind(ButtonKind::Ghost)
+                        .on(move |_: &Activate| {
+                            ui.graph_moved.set(Default::default());
+                            ui.graph_viewport.set(None);
+                        }),
+                )),
+            when(
+                move || scene.with(|scene| scene.hidden > 0),
+                move || {
+                    row()
+                        .css(css! { padding: 0 theme(space-xxxl) theme(space-md) theme(space-xxxl); width: 100%; })
+                        .children(callout(Icons::About, StatusTone::Info, move || {
+                            format!(
+                                "还有 {} 个对象未显示。选中一个对象并打开「只看邻域」，或减少类型。",
+                                scene.with(|scene| scene.hidden)
+                            )
                         }))
-                    }
-                })
+                },
+            ),
+            when(empty, || {
+                centered(
+                    empty_state("没有可以显示的对象")
+                        .message(Some(Arc::from("新建资料并建立关系，或打开上方的类型。")))
+                        .icon(tabler::AFFILIATE),
+                )
+            }),
+            when(move || !empty(), move || canvas(ui, model)).grow(),
+        ))
+}
+
+fn canvas(ui: Ui, model: nana_ui::runtime::view::Computed<GraphModel>) -> impl IntoView {
+    let size = signal(GraphSize::new(0.0, 0.0));
+    widget(
+        GraphCanvas::new("relations", GraphModel::default())
+            .label("关系图谱")
+            .style(super::filled()),
+    )
+    .bind(move |canvas| {
+        let model = model.get();
+        let fitted = ui.graph_viewport.get().or_else(|| {
+            let size = size.get();
+            let bounds = model.bounds().filter(|_| size.width > 0.0)?;
+            let fit = GraphViewport::fit(bounds, size, FIT_PADDING);
+            // 对象很少时不放大超过原尺寸。
+            Some(if fit.zoom > 1.0 {
+                let center = GraphPoint::new(size.width * 0.5, size.height * 0.5);
+                fit.zoom_at(center, 1.0 / fit.zoom)
             } else {
-                button("编辑对象").disabled(true)
+                fit
+            })
+        });
+        canvas.set_model(model);
+        canvas.set_viewport(fitted.unwrap_or_default());
+        canvas.set_selection(
+            ui.graph_focus
+                .with(|focus| focus.as_ref().map(entity_key))
+                .map(|key| GraphSelection::Node(key.into())),
+        );
+    })
+    .on(move |event: &SizeChanged| {
+        size.set(GraphSize::new(event.width, event.height));
+    })
+    .on(move |event: &GraphCanvasEvent| match event {
+        GraphCanvasEvent::SelectionChanged(selection) => {
+            let focus = match selection {
+                Some(GraphSelection::Node(node)) => parse_entity(node.as_str()),
+                _ => None,
             };
-            widget(Card::new().title("聚焦节点"))
-                .children(column().gap(6.0).children((text(title), editor)))
-                .into_any()
+            if focus.is_none() {
+                ui.graph_nearby.set(false);
+            }
+            ui.graph_focus.set(focus);
         }
-        None => widget(Card::new().title("聚焦节点"))
-            .children(text("点击节点聚焦"))
-            .into_any(),
-    };
-    column()
-        .gap(12.0)
-        .children((edges_card, focus_card))
-        .into_any()
+        GraphCanvasEvent::NodePositionChanged { node, position } => {
+            ui.graph_moved.update(|moved| {
+                moved.insert(node.as_str().into(), (position.x, position.y));
+            });
+        }
+        GraphCanvasEvent::ViewportChanged(viewport) => {
+            ui.graph_viewport.set(Some(*viewport));
+        }
+        _ => {}
+    })
 }
 
-fn select_value(current: &str) -> Option<std::sync::Arc<str>> {
-    if current.is_empty() {
-        None
-    } else {
-        Some(std::sync::Arc::from(current))
-    }
+/// 右侧面板里的对象详情。
+pub fn node(ui: Ui, entity: EntityRef) -> impl IntoView {
+    let name = ui
+        .library
+        .with(|library| title_of(library, &entity))
+        .unwrap_or_default();
+    let kind = Kind::of(&entity).map(Kind::label).unwrap_or_default();
+    let links = computed({
+        let entity = entity.clone();
+        move || neighbours(ui, &entity)
+    });
+    (
+        column()
+            .css(css! { gap: theme(space-xl); width: 100%; padding: 0 theme(space-xl); })
+            .children((
+                column()
+                    .css(css! { gap: theme(space-xxs); width: 100%; })
+                    .children((title(name), muted(kind))),
+                row().css(css! { gap: theme(space-sm); }).children((
+                    action("打开", Msg::Open(entity.clone())),
+                    quiet("问助手", Msg::AskAbout(entity)),
+                )),
+            )),
+        captioned(
+            move || format!("相连 {}", links.with(Vec::len)),
+            (),
+            each(
+                links,
+                |link| link.clone(),
+                |(label, other, title)| {
+                    list_row(title)
+                        .detail(label)
+                        .on_cx(send::<_, Activate>(Msg::ShowInGraph(other)))
+                },
+            )
+            .gap(space::XXS),
+        ),
+    )
 }
 
-fn entity_type_label(entity_type: &str) -> &str {
-    match entity_type {
-        "entry" => "词条",
-        "character" => "角色",
-        "event" => "事件",
-        "axiom" => "公理",
-        _ => "实体",
-    }
+fn neighbours(ui: Ui, entity: &EntityRef) -> Vec<(String, EntityRef, String)> {
+    ui.library.with(|library| {
+        edges(library)
+            .into_iter()
+            .filter_map(|(_, label, source, target, _)| {
+                let other = if source == *entity {
+                    target
+                } else if target == *entity {
+                    source
+                } else {
+                    return None;
+                };
+                let title = title_of(library, &other)?;
+                Some((label, other, title))
+            })
+            .collect()
+    })
 }
 
-fn collection_from_entity_type(entity_type: &str) -> Option<Collection> {
-    match entity_type {
-        "entry" => Some(Collection::Entry),
-        "character" => Some(Collection::Character),
-        "event" => Some(Collection::Event),
-        "axiom" => Some(Collection::Axiom),
-        _ => None,
+type Edge = (String, String, EntityRef, EntityRef, bool);
+
+/// 显式关系与事件参与关系统一成图谱的边。
+fn edges(library: &ameya_core::services::library::LibraryProjectSnapshot) -> Vec<Edge> {
+    let relations = library.relations.iter().map(|relation| {
+        (
+            relation.id.clone(),
+            relation.relation_type.clone(),
+            relation.source.clone(),
+            relation.target.clone(),
+            relation.directed,
+        )
+    });
+    let participants = library.participants.iter().map(|item| {
+        let who = EntityRef {
+            entity_type: item.entity_type.clone(),
+            entity_id: item.entity_id.clone(),
+        };
+        (
+            item.id.clone(),
+            "参与".to_string(),
+            who,
+            Kind::Event.entity(&item.event_id),
+            true,
+        )
+    });
+    relations.chain(participants).collect()
+}
+
+fn scene(ui: Ui) -> Scene {
+    let kinds = ui.graph_kinds.get();
+    let focus = ui.graph_focus.get().filter(|_| ui.graph_nearby.get());
+    ui.library.with(|library| {
+        let edges = edges(library);
+        let near = |entity: &EntityRef| match &focus {
+            None => true,
+            Some(focus) => {
+                entity == focus
+                    || edges.iter().any(|(_, _, source, target, _)| {
+                        (source == focus && target == entity)
+                            || (target == focus && source == entity)
+                    })
+            }
+        };
+        let mut rows: Vec<_> = objects(library)
+            .into_iter()
+            .filter(|row| {
+                (kinds.contains(&row.kind) || focus.as_ref() == Some(&row.entity))
+                    && near(&row.entity)
+            })
+            .collect();
+        // 关联多的对象优先进入画布，保证截断后仍是主干结构。
+        rows.sort_by_key(|row| std::cmp::Reverse(row.links));
+        let hidden = rows.len().saturating_sub(NODE_LIMIT);
+        rows.truncate(NODE_LIMIT);
+        let index = |entity: &EntityRef| rows.iter().position(|row| row.entity == *entity);
+        let links = edges
+            .iter()
+            .filter_map(|(id, _, source, target, directed)| {
+                Some(Link {
+                    id: id.clone(),
+                    source: index(source)?,
+                    target: index(target)?,
+                    directed: *directed,
+                })
+            })
+            .collect();
+        Scene {
+            nodes: rows
+                .iter()
+                .map(|row| (entity_key(&row.entity), row.kind, row.title.clone()))
+                .collect(),
+            edges: links,
+            hidden,
+        }
+    })
+}
+
+fn model(ui: Ui, scene: &Scene, positions: &[(f32, f32)]) -> GraphModel {
+    ui.graph_moved.with(|moved| {
+        let nodes: Vec<_> = scene
+            .nodes
+            .iter()
+            .zip(positions)
+            .map(|((key, kind, title), automatic)| {
+                let (x, y) = moved.get(key).copied().unwrap_or(*automatic);
+                GraphNode::new(
+                    key.as_str(),
+                    title.as_str(),
+                    GraphPoint::new(x, y),
+                    GraphSize::new(NODE_WIDTH, NODE_HEIGHT),
+                )
+                .with_port(GraphPort::new(
+                    LEFT,
+                    "",
+                    GraphPortKind::Input,
+                    GraphPortSide::Left,
+                ))
+                .with_port(GraphPort::new(
+                    RIGHT,
+                    "",
+                    GraphPortKind::Output,
+                    GraphPortSide::Right,
+                ))
+                .with_accent(accent(*kind))
+                .fit_height_to_ports()
+            })
+            .collect();
+        let edges: Vec<_> = scene
+            .edges
+            .iter()
+            .map(|edge| {
+                // 从面向对方的一侧连出，避免连线横穿节点标题。
+                let (source, target) = (&nodes[edge.source], &nodes[edge.target]);
+                let sides = if source.position.x <= target.position.x {
+                    (RIGHT, LEFT)
+                } else {
+                    (LEFT, RIGHT)
+                };
+                let link = GraphEdge::new(
+                    edge.id.as_str(),
+                    GraphEndpoint::new(source.id.clone(), sides.0),
+                    GraphEndpoint::new(target.id.clone(), sides.1),
+                )
+                .with_routing(GraphEdgeRouting::Straight);
+                if edge.directed {
+                    link.with_target_marker(GraphEdgeMarker::Arrow)
+                } else {
+                    link
+                }
+            })
+            .collect();
+        GraphModel::new(nodes, edges).unwrap_or_default()
+    })
+}
+
+fn accent(kind: Kind) -> SemanticColorRole {
+    match kind {
+        Kind::Entry => SemanticColorRole::Muted,
+        Kind::Character => SemanticColorRole::Accent,
+        Kind::Event => SemanticColorRole::Success,
+        Kind::Axiom => SemanticColorRole::Warning,
     }
 }

@@ -1,6 +1,6 @@
 //! TipTap JSON ⇄ NanaUI RichText 双向转换器（纯函数，无状态依赖）。
 //!
-//! 存量契约来自 Tauri 版 `src/components/richTextContent.ts`：合法内容是
+//! 存量数据契约：合法内容是
 //! TipTap 文档 JSON `{"type":"doc","content":[...]}`；空串与非 doc JSON 按
 //! 纯文本包裹规则归一为段落（CRLF 归一、按 `\n` 分段）。RichText 侧 API 见
 //! `plans/audit/nanaui-api-reference.md` §4：spans 为字节区间，字符边界对齐
@@ -227,7 +227,7 @@ fn chunks_to_rich(chunks: Vec<Chunk>) -> RichText {
 
 fn marks_of(style: &RichSpanStyle) -> Vec<&'static str> {
     let mut marks = Vec::new();
-    if style.shape.weight.map_or(false, |weight| weight >= 600) {
+    if style.shape.weight.is_some_and(|weight| weight >= 600) {
         marks.push("bold");
     }
     if style.shape.italic == Some(true) {
@@ -236,7 +236,7 @@ fn marks_of(style: &RichSpanStyle) -> Vec<&'static str> {
     if style
         .paint
         .decoration
-        .map_or(false, |decoration| decoration.line_through)
+        .is_some_and(|decoration| decoration.line_through)
     {
         marks.push("strike");
     }

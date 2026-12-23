@@ -35,6 +35,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "character_trait_deltas",
         sql: include_str!("../../migrations/0005_character_trait_deltas.sql"),
     },
+    Migration {
+        version: 6,
+        name: "ai_job_payload",
+        sql: include_str!("../../migrations/0006_ai_job_payload.sql"),
+    },
 ];
 
 pub fn run_migrations(connection: &mut Connection) -> rusqlite::Result<()> {
@@ -101,12 +106,12 @@ mod tests {
         run_migrations(&mut connection).expect("first migration run succeeds");
         run_migrations(&mut connection).expect("second migration run succeeds");
 
-        assert_eq!(current_schema_version(&connection).unwrap(), 5);
+        assert_eq!(current_schema_version(&connection).unwrap(), 6);
         let count: i64 = connection
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(count, 5);
+        assert_eq!(count, 6);
     }
 }

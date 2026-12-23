@@ -43,6 +43,7 @@ where
                 program: invocation.program,
                 args: vec!["--help".into()],
                 working_dir: None,
+                stdin: None,
                 timeout: self.config.timeout,
             })
             .map_err(|error| map_cli_process_error("Codex", "codex", error))?;
@@ -71,6 +72,7 @@ where
                 program: invocation.program,
                 args: invocation.args,
                 working_dir: Some(self.config.workspace.clone()),
+                stdin: invocation.stdin,
                 timeout: self.config.timeout,
             })
             .map_err(|error| map_cli_process_error("Codex", "codex", error))?;

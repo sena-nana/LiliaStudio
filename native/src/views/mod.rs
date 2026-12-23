@@ -1,62 +1,566 @@
-//! 16 条路由的页面视图。`page` 按 store 里的当前路由动态切换；
-//! 控制台页面与工作台页面均在本目录各模块内完成布局。
+//! 视图层：只读界面信号并发出消息，不直接访问业务数据。版式规则见仓库根目录的 DESIGN.md。
 
-mod agent;
+mod assistant;
 mod audit;
-mod backup;
-mod diagnostics;
+mod dialogs;
 mod graph;
 mod growth;
-mod help;
-mod home;
-mod indexing;
-mod jobs;
-mod projects;
-mod prompts;
-mod search;
+mod library;
+mod panel;
+mod relations;
 mod settings;
-mod simulation;
+mod sidebar;
 mod timeline;
+mod titlebar;
 
-use nana_ui::runtime::view::Store;
-use nana_ui::runtime::view::{dynamic, widget, AnyView, IntoView};
-use nana_ui::runtime::{ScrollAxes, ScrollView};
-use nana_ui::RuntimeProgramContext;
+use std::sync::Arc;
 
-use crate::state::{AppMessage, AppState, AppStateStoreFields};
-use crate::Route;
+use ameya_core::services::library::LibraryProjectSnapshot;
+use nana_ui::{
+    core::ControlSize,
+    css,
+    runtime::{
+        view::{
+            action_menu_item, breadcrumb, button, capsule_bar, column, computed, dynamic, each,
+            empty_state, entity_ref, group_block, heading_row, heading_tools, row, select,
+            settings_row, text_input, widget, AnyView, CapsuleItem, Computed, DesktopShellElExt,
+            El, EntityRef, IntoProp, IntoView, SettingsRowElExt, Signal, Writable,
+        },
+        ActionMenu, Activate, Button, Card, CommandPalette, CommandPaletteEvent,
+        CommandPaletteItem, DesktopShell, FormField, Icon, IconButton, Icons, LengthSpec, ListItem,
+        NodeStyle, OverlayHost, RowToolsRest, ScrollAxes, ScrollView, SearchDropdown,
+        SearchDropdownOption, Select, SelectOption, SemanticColorRole, SettingsRow, Stack, Text,
+        TextArea, WorkspaceModel,
+    },
+    theme::{ElevationRole, RadiusTier, SpacingStep, TextWeight, TypeRole},
+    widgets::{Breadcrumb, BreadcrumbEvent},
+    ButtonKind, CardKind, RegionId, RegionRole, RegionState, WorkspaceLayout,
+};
 
-/// 路由分发：route 变化时重建 primary 分支。
-pub fn page(app: Store<AppState>, _context: RuntimeProgramContext<AppMessage>) -> impl IntoView {
-    widget(ScrollView::new(ScrollAxes::Vertical)).children(dynamic(app.route(), move |route| {
-        let app = app.clone();
-        match route {
-            Route::Home => home::page(app).into_any(),
-            Route::Projects => projects::page(app).into_any(),
-            Route::Growth => growth::page(app).into_any(),
-            Route::Timeline => timeline::page(app).into_any(),
-            Route::Audit => audit::page(app).into_any(),
-            Route::Graph => graph::page(app).into_any(),
-            Route::Search => search::page(app).into_any(),
-            Route::Indexing => indexing::page(app).into_any(),
-            Route::Backup => backup::page(app).into_any(),
-            Route::Simulation => simulation::page(app).into_any(),
-            Route::Agent => agent::page(app).into_any(),
-            Route::Settings => settings::page(app).into_any(),
-            Route::Help => help::page().into_any(),
-            Route::Diagnostics => diagnostics::page(app).into_any(),
-            Route::Jobs => jobs::page(app).into_any(),
-            Route::PromptTemplates => prompts::page(app).into_any(),
+pub use titlebar::path;
+
+use crate::{
+    message::Msg,
+    ui::{entity_key, objects, send, Area, Kind, Ui},
+};
+
+/// 右侧停靠面板的宽度：默认、最窄、最宽。
+const PANEL: [f32; 3] = [360.0, 320.0, 640.0];
+const SIDEBAR: [f32; 3] = [240.0, 200.0, 360.0];
+
+#[derive(Clone, Copy)]
+pub struct Refs {
+    pub shell: EntityRef<DesktopShell>,
+    pub overlay: EntityRef<OverlayHost>,
+    pub breadcrumb: EntityRef<Breadcrumb>,
+    pub status: EntityRef<Stack>,
+}
+
+impl Refs {
+    pub fn new() -> Self {
+        Self {
+            shell: entity_ref(),
+            overlay: entity_ref(),
+            breadcrumb: entity_ref(),
+            status: entity_ref(),
         }
+    }
+}
+
+pub fn shell(ui: Ui, refs: Refs) -> impl IntoView {
+    let layout = WorkspaceLayout::new([
+        RegionState::new(RegionId::Resources, RegionRole::Resources)
+            .size(SIDEBAR[0])
+            .min_size(SIDEBAR[1])
+            .max_size(SIDEBAR[2])
+            .collapsible(true)
+            .resizable(true),
+        RegionState::new(RegionId::Primary, RegionRole::Primary)
+            .min_size(480.0)
+            .fill_priority(1),
+        RegionState::new(RegionId::Inspector, RegionRole::Inspector)
+            .size(PANEL[0])
+            .min_size(PANEL[1])
+            .max_size(PANEL[2])
+            .hidden(true)
+            .resizable(true),
+    ])
+    .expect("工作区区域 id 唯一");
+    let shell =
+        widget(
+            DesktopShell::from_model(WorkspaceModel::with_layout(layout))
+                .title("Ameya")
+                .title_center_width(480.0),
+        )
+        .entity_ref(refs.shell)
+        .title_leading(
+            widget(IconButton::new(Icons::Sidebar, "切换侧栏").with_tooltip("切换侧栏"))
+                .on_cx(send::<_, Activate>(Msg::ToggleSidebar)),
+        )
+        .title_center(breadcrumb().entity_ref(refs.breadcrumb).on_cx(
+            move |_, event: &BreadcrumbEvent, cx| {
+                let step = path(ui).into_iter().nth(event.index);
+                if let Some(message) = step.and_then(|step| step.target) {
+                    cx.dispatch_program_all(message);
+                }
+            },
+        ))
+        .title_trailing(titlebar::tools(ui))
+        .navigation(sidebar::sidebar(ui))
+        .primary(page(ui))
+        .inspector(panel::panel(ui));
+    // 提示层在对话框之上，对话框打开时仍能看到保存失败等提示。
+    widget(Stack::fill_column(0.0)).children((
+        shell,
+        dialogs::layer(ui, refs.overlay),
+        column().entity_ref(refs.status).css(css! {
+            position: fixed; left: 0; top: 0; width: 100%; height: 100%;
+        }),
+    ))
+}
+
+fn page(ui: Ui) -> impl IntoView {
+    #[derive(Clone, PartialEq)]
+    enum Page {
+        Fatal(String),
+        Settings,
+        Empty,
+        Main(Area),
+    }
+    let current = computed(move || {
+        if let Some(error) = ui.fatal.get() {
+            return Page::Fatal(error);
+        }
+        match ui.area.get() {
+            Area::Settings => Page::Settings,
+            _ if ui.project_id.with(Option::is_none) => Page::Empty,
+            area => Page::Main(area),
+        }
+    });
+    widget(Stack::fill_column(0.0)).children(dynamic(current, move |page| match page {
+        Page::Fatal(error) => centered(
+            empty_state("无法打开本地数据")
+                .message(Some(Arc::from(error.as_str())))
+                .icon(Icons::AlertTriangle),
+        ),
+        Page::Settings => settings::page(ui).into_any(),
+        Page::Empty => welcome(),
+        Page::Main(Area::Graph) => graph::page(ui).into_any(),
+        Page::Main(Area::Timeline) => timeline::page(ui).into_any(),
+        Page::Main(Area::Audit) => audit::page(ui).into_any(),
+        Page::Main(Area::Assistant) => assistant::page(ui).into_any(),
+        Page::Main(_) => library::page(ui).into_any(),
     }))
 }
 
-/// 定宽竖直面板：多栏工作台里给每栏显式宽度，避免栏内输入控件把
-/// 同行兄弟挤出窗口（NanaUI 布局在 Shrink 行里不收缩子项）。
-pub(crate) fn pane(width: f32, view: impl IntoView) -> AnyView {
-    widget(nana_ui::runtime::Stack::column(0.0).with_layout(|layout| {
-        layout.width = Some(nana_ui::runtime::LengthSpec::Px(width));
-    }))
-    .children(view)
-    .into_any()
+fn welcome() -> AnyView {
+    centered(
+        empty_state("从一个项目开始")
+            .message(Some(Arc::from(
+                "项目保存在本机。可以新建空项目，或先用示例项目了解资料、图谱和审计如何配合。",
+            )))
+            .icon(Icons::Workspace)
+            .action(row().css(css! { gap: theme(space-sm); }).children((
+                primary("新建项目", Msg::EditProject { create: true }),
+                action("打开示例项目", Msg::CreateSample),
+                action("导入归档", Msg::Import),
+            ))),
+    )
+}
+
+pub fn command_palette(items: Vec<CommandPaletteItem>) -> impl IntoView {
+    widget(
+        CommandPalette::new("搜索与命令", items)
+            .filtered_items(true)
+            .placeholder("搜索对象或命令")
+            .empty_label("没有匹配的对象或命令"),
+    )
+    .on_cx(|_, event: &CommandPaletteEvent, cx| {
+        cx.dispatch_program_all(Msg::Palette(event.clone()));
+    })
+}
+
+// ---- 按钮与文字 ----
+
+fn action(label: impl IntoProp<String>, message: Msg) -> El<Button> {
+    button(label)
+        .kind(ButtonKind::Subtle)
+        .on_cx(send::<_, Activate>(message))
+}
+
+fn primary(label: impl IntoProp<String>, message: Msg) -> El<Button> {
+    action(label, message).kind(ButtonKind::Primary)
+}
+
+fn quiet(label: impl IntoProp<String>, message: Msg) -> El<Button> {
+    action(label, message).kind(ButtonKind::Ghost)
+}
+
+/// 行内的小按钮，和同一行的菜单等高。
+fn row_action(label: impl IntoProp<String>, message: Msg) -> El<Button> {
+    widget(Button::new("").size(ControlSize::Small))
+        .label(label)
+        .kind(ButtonKind::Subtle)
+        .on_cx(send::<_, Activate>(message))
+}
+
+/// 标题行和列表行上的图标工具。
+fn tool(icon: Icon, label: impl Into<Arc<str>>, message: Msg) -> El<IconButton> {
+    let label = label.into();
+    widget(IconButton::tool(icon, label.clone()).with_tooltip(label))
+        .on_cx(send::<_, Activate>(message))
+}
+
+fn typed(value: impl IntoProp<String>, role: TypeRole, color: SemanticColorRole) -> El<Text> {
+    widget(Text::new("").role(role).color(color)).value(value)
+}
+
+fn title(value: impl IntoProp<String>) -> El<Text> {
+    widget(
+        Text::new("")
+            .role(TypeRole::Title)
+            .weight(TextWeight::Semibold)
+            .color(SemanticColorRole::Text)
+            .truncating(),
+    )
+    .value(value)
+}
+
+/// 分组标题：小号、半粗、次要色。
+fn caption(value: impl IntoProp<String>) -> El<Text> {
+    widget(
+        Text::new("")
+            .role(TypeRole::Meta)
+            .weight(TextWeight::Semibold)
+            .color(SemanticColorRole::Muted),
+    )
+    .value(value)
+}
+
+fn section(value: impl IntoProp<String>) -> El<Text> {
+    typed(value, TypeRole::Section, SemanticColorRole::Text)
+}
+
+fn muted(value: impl IntoProp<String>) -> El<Text> {
+    typed(value, TypeRole::Meta, SemanticColorRole::Muted)
+}
+
+fn body(value: impl IntoProp<String>) -> El<Text> {
+    typed(value, TypeRole::Body, SemanticColorRole::Text)
+}
+
+// ---- 版式 ----
+
+/// 滚动的居中内容列，所有以阅读和填写为主的页面共用。
+fn page_column(content: impl IntoView) -> impl IntoView {
+    scroll(
+        column()
+            .css(css! { width: 100%; align-items: center; padding: theme(space-page); })
+            .children(
+                column()
+                    .css(css! { width: 100%; max-width: 760px; gap: theme(space-page-tight); })
+                    .children(content),
+            ),
+    )
+}
+
+/// 页面标题行：左侧标题，右侧筛选和新建。
+fn page_title(name: impl IntoProp<String>, tools: impl IntoView) -> impl IntoView {
+    heading_row(
+        title(name),
+        heading_tools(tools)
+            .inline()
+            .css(css! { gap: theme(space-sm); }),
+    )
+}
+
+/// 一组相关的行：小标题在上，淡底块在下。
+fn group(name: impl IntoProp<String>, tools: impl IntoView, rows: impl IntoView) -> impl IntoView {
+    captioned(name, tools, group_block(rows))
+}
+
+/// 小标题加内容。可点开的列表直接平铺，不套底色。
+fn captioned(
+    name: impl IntoProp<String>,
+    tools: impl IntoView,
+    content: impl IntoView,
+) -> El<Stack, impl IntoView> {
+    column()
+        .css(css! { gap: theme(space-sm); width: 100%; })
+        .children((
+            heading_row(caption(name), heading_tools(tools))
+                .css(css! { padding: 0 theme(space-xl); width: 100%; }),
+            content,
+        ))
+}
+
+/// 分组里的一行：名称在左，控件右对齐成一列。
+fn property(label: &'static str, control: impl IntoView) -> El<SettingsRow, impl IntoView> {
+    settings_row(label).control(
+        column()
+            .css(css! { width: 320px; flex-shrink: 0; align-items: stretch; })
+            .children(control),
+    )
+}
+
+fn text_property(
+    label: &'static str,
+    placeholder: &'static str,
+    value: impl Writable<String>,
+) -> impl IntoView {
+    property(label, line_input(label, placeholder, value))
+}
+
+/// 只读的一行：名称在左，取值在右。
+fn fact(label: &'static str, value: String) -> impl IntoView {
+    settings_row(label).control(muted(value))
+}
+
+fn tab<K>(key: K, icon: Icon, label: &'static str) -> CapsuleItem<K> {
+    CapsuleItem::new(key, icon, label)
+}
+
+/// 切换同一页面内的视图；表单里的取值用分段控件。
+fn switcher<K: Copy + PartialEq + Send + 'static>(
+    label: &'static str,
+    tabs: impl IntoIterator<Item = CapsuleItem<K>>,
+    current: Signal<K>,
+    mut select: impl FnMut(K) + Send + 'static,
+) -> impl IntoView {
+    capsule_bar(tabs, move || Some(current.get()))
+        .label(label)
+        .expand_active_label(false)
+        .on_select(move |key| {
+            if let Some(key) = key {
+                select(key);
+            }
+        })
+}
+
+/// 页面上的一段长文字：小标题和其他分组对齐，输入框占满内容列。
+fn passage(
+    label: &'static str,
+    placeholder: &'static str,
+    rows: usize,
+    value: impl Writable<String>,
+) -> impl IntoView {
+    captioned(label, (), long_input(label, placeholder, rows, value))
+}
+
+/// 平铺的可点列表行，文字与小标题左缘对齐。
+fn list_row(label: impl IntoProp<String>) -> El<ListItem> {
+    widget(ListItem::new("").tools_rest(RowToolsRest::Reserve))
+        .css(css! { padding: 0 theme(space-xl); })
+        .label(label)
+}
+
+/// 浮在内容上的卡片：输入区、保存栏。
+fn raised(content: impl IntoView) -> El<Card, impl IntoView> {
+    let mut card = Card::new().kind(CardKind::Surface);
+    card.style = card
+        .style
+        .clone()
+        .surface(SemanticColorRole::Raised)
+        .border(SemanticColorRole::BorderSoft, nana_ui::HAIRLINE)
+        .radius(RadiusTier::Xxl)
+        .gap_step(SpacingStep::Xs)
+        .padding_step(SpacingStep::Md, SpacingStep::Md)
+        .elevation(ElevationRole::Surface);
+    widget(card)
+        .css(css! { width: 100%; max-width: 760px; flex-shrink: 0; })
+        .children(content)
+}
+
+/// 固定在内容列底部的一条，两侧与内容列对齐。
+fn dock(content: impl IntoView) -> impl IntoView {
+    column()
+        .css(css! { width: 100%; flex-shrink: 0; align-items: center; padding: theme(space-md) theme(space-page) theme(space-xxxl) theme(space-page); })
+        .children(content)
+}
+
+/// 就地展开的小表单，与它所属的列表同宽。
+fn form_block(content: impl IntoView) -> impl IntoView {
+    widget(
+        Stack::column(0.0)
+            .width(LengthSpec::Fill)
+            .surface(SemanticColorRole::Subtle)
+            .radius(RadiusTier::Md)
+            .gap_step(SpacingStep::Xl)
+            .padding_step(SpacingStep::Xl, SpacingStep::Xl),
+    )
+    .children(content)
+}
+
+/// 一排操作，靠右，主按钮在最后。
+fn buttons() -> El<Stack> {
+    row().css(
+        css! { gap: theme(space-sm); width: 100%; justify-content: flex-end; align-items: center; },
+    )
+}
+
+fn scroll(content: impl IntoView) -> impl IntoView {
+    widget(ScrollView::new(ScrollAxes::Vertical))
+        .css(css! { flex-grow: 1; min-height: 0; width: 100%; })
+        .children(content)
+}
+
+fn filled() -> NodeStyle {
+    let mut style = NodeStyle::default();
+    let layout = Arc::make_mut(&mut style.layout);
+    layout.width = Some(LengthSpec::Fill);
+    layout.height = Some(LengthSpec::Fill);
+    style
+}
+
+fn centered(content: impl IntoView) -> AnyView {
+    column()
+        .css(css! {
+            align-items: center; justify-content: center;
+            width: 100%; height: 100%; flex-grow: 1; padding: theme(space-page);
+        })
+        .children(column().css(css! { max-width: 480px; }).children(content))
+        .into_any()
+}
+
+// ---- 输入 ----
+
+/// 名称在上、控件在下的表单项，用于面板和对话框这类窄处。
+fn field(label: &'static str, control: impl IntoView) -> El<FormField> {
+    widget(FormField::new(label))
+        .css(css! { width: 100%; min-width: 0; })
+        .control(control)
+}
+
+fn line_field(
+    label: &'static str,
+    placeholder: &'static str,
+    value: impl Writable<String>,
+) -> El<FormField> {
+    field(label, line_input(label, placeholder, value))
+}
+
+fn line_input(
+    label: &'static str,
+    placeholder: &'static str,
+    value: impl Writable<String>,
+) -> impl IntoView {
+    text_input()
+        .label(Some(Arc::from(label)))
+        .placeholder(Arc::from(placeholder))
+        .model(value)
+        .width(Some(LengthSpec::Fill))
+}
+
+fn area_field(
+    label: &'static str,
+    placeholder: &'static str,
+    rows: usize,
+    value: impl Writable<String>,
+) -> El<FormField> {
+    field(label, long_input(label, placeholder, rows, value))
+}
+
+/// 随内容增高的多行输入，至少 `rows` 行。
+fn long_input(
+    label: &'static str,
+    placeholder: &'static str,
+    rows: usize,
+    value: impl Writable<String>,
+) -> El<TextArea> {
+    widget(TextArea::new("").auto_grow(rows, rows.max(12)))
+        .label(Some(Arc::from(label)))
+        .placeholder(Arc::from(placeholder))
+        .model(value)
+        .width(Some(LengthSpec::Fill))
+}
+
+fn choice(
+    label: &'static str,
+    options: impl IntoProp<Vec<SelectOption>>,
+    value: impl Writable<Option<Arc<str>>>,
+) -> El<Select> {
+    select()
+        .label(Some(Arc::from(label)))
+        .options(options)
+        .model(value)
+        .width(Some(LengthSpec::Fill))
+}
+
+/// 胶囊形的取值菜单，放在输入区和标题行里。
+fn picker(
+    name: &'static str,
+    icon: Icon,
+    options: impl Fn() -> Vec<SelectOption> + Send + 'static,
+    value: Signal<Option<Arc<str>>>,
+) -> impl IntoView {
+    let options = computed(options);
+    let label = computed(move || {
+        let value = value.get();
+        options.with(|options| {
+            options
+                .iter()
+                .find(|option| Some(&option.value) == value.as_ref())
+                .map_or_else(|| Arc::from(name), |option| option.label.clone())
+        })
+    });
+    widget(
+        ActionMenu::new()
+            .picker_trigger(Some(icon), name)
+            .trigger_kind(ButtonKind::Ghost)
+            .accessible_name(name),
+    )
+    .label(move || label.get())
+    .children(each(
+        options,
+        |option| (option.value.clone(), option.label.clone()),
+        move |option| {
+            let (current, chosen) = (option.value.clone(), option.value);
+            action_menu_item(option.label)
+                .active(move || value.with(|value| value.as_ref() == Some(&current)))
+                .on(move |_: &Activate| value.set(Some(chosen.clone())))
+        },
+    ))
+}
+
+/// 按名称搜索的对象选择器，选项随资料库更新。
+fn object_picker(
+    ui: Ui,
+    placeholder: &'static str,
+    accepts: impl Fn(Kind, &str) -> bool + Send + 'static,
+    selected: impl Fn() -> Option<Arc<str>> + Send + 'static,
+) -> El<SearchDropdown> {
+    let options = object_options(ui, accepts);
+    widget(SearchDropdown::new(None::<Arc<str>>).placeholder(placeholder)).bind(move |view| {
+        view.options = options.get();
+        view.value = selected();
+    })
+}
+
+fn object_options(
+    ui: Ui,
+    accepts: impl Fn(Kind, &str) -> bool + Send + 'static,
+) -> Computed<Vec<SearchDropdownOption>> {
+    computed(move || {
+        ui.library.with(|library: &LibraryProjectSnapshot| {
+            objects(library)
+                .into_iter()
+                .filter(|row| accepts(row.kind, &entity_key(&row.entity)))
+                .map(|row| {
+                    SearchDropdownOption::new(entity_key(&row.entity), row.title)
+                        .hint(row.kind.label())
+                })
+                .collect::<Vec<_>>()
+        })
+    })
+}
+
+fn is<T: PartialEq + Copy + Send + 'static>(
+    current: Signal<T>,
+    value: T,
+) -> impl Fn() -> bool + Send + 'static {
+    move || current.get() == value
+}
+
+fn time(stamp: &str) -> String {
+    stamp.get(..16).unwrap_or(stamp).replace('T', " ")
 }

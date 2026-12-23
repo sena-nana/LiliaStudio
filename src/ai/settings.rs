@@ -7,6 +7,24 @@ use serde::{Deserialize, Serialize};
 
 const SETTINGS_FILE_NAME: &str = "ai-provider-settings.json";
 
+/// 模板不含 `{prompt}` 时提示词走标准输入，避免命令行长度和引号转义问题。
+pub const CODEX_COMMAND_TEMPLATE: &str =
+    r#"codex exec --skip-git-repo-check --sandbox read-only --cd "{workspace}" -"#;
+pub const CLAUDE_COMMAND_TEMPLATE: &str =
+    r#"claude -p --output-format json --max-turns {max_turns} --tools """#;
+
+/// 旧版默认模板使用了 CLI 不支持的参数，读取到时换成当前默认值。
+const RETIRED_COMMAND_TEMPLATES: [(&str, &str); 2] = [
+    (
+        r#"codex exec --cd "{workspace}" --ask-for-approval never --sandbox workspace-write "{prompt}""#,
+        CODEX_COMMAND_TEMPLATE,
+    ),
+    (
+        r#"claude -p "{prompt}" --output-format json --cwd "{workspace}" --max-turns {max_turns}"#,
+        CLAUDE_COMMAND_TEMPLATE,
+    ),
+];
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub enum AiProviderKind {
@@ -16,6 +34,28 @@ pub enum AiProviderKind {
 }
 
 impl AiProviderKind {
+    pub const ALL: [Self; 3] = [Self::OpenAiCompatible, Self::ClaudeCli, Self::CodexCli];
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::OpenAiCompatible => "openAiCompatible",
+            Self::CodexCli => "codexCli",
+            Self::ClaudeCli => "claudeCli",
+        }
+    }
+
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.slug() == slug)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenAiCompatible => "OpenAI 兼容接口",
+            Self::CodexCli => "Codex CLI",
+            Self::ClaudeCli => "Claude CLI",
+        }
+    }
+
     fn secret_slug(self) -> &'static str {
         match self {
             Self::OpenAiCompatible => "openAiCompatibleApiKey",
@@ -62,10 +102,7 @@ impl AiProviderConfig {
             api_key: None,
             chat_model: None,
             embedding_model: None,
-            command_template: Some(
-                r#"codex exec --cd "{workspace}" --ask-for-approval never --sandbox workspace-write "{prompt}""#
-                    .into(),
-            ),
+            command_template: Some(CODEX_COMMAND_TEMPLATE.into()),
             enabled: true,
         }
     }
@@ -77,10 +114,7 @@ impl AiProviderConfig {
             api_key: None,
             chat_model: None,
             embedding_model: None,
-            command_template: Some(
-                r#"claude -p "{prompt}" --output-format json --cwd "{workspace}" --max-turns {max_turns}"#
-                    .into(),
-            ),
+            command_template: Some(CLAUDE_COMMAND_TEMPLATE.into()),
             enabled: true,
         }
     }
@@ -130,6 +164,20 @@ pub trait SecretStore: Send + Sync {
     fn read_secret(&self, name: &str) -> Result<Option<String>, String>;
     fn write_secret(&self, name: &str, secret: &str) -> Result<(), String>;
     fn delete_secret(&self, name: &str) -> Result<(), String>;
+}
+
+impl<T: SecretStore + ?Sized> SecretStore for std::sync::Arc<T> {
+    fn read_secret(&self, name: &str) -> Result<Option<String>, String> {
+        (**self).read_secret(name)
+    }
+
+    fn write_secret(&self, name: &str, secret: &str) -> Result<(), String> {
+        (**self).write_secret(name, secret)
+    }
+
+    fn delete_secret(&self, name: &str) -> Result<(), String> {
+        (**self).delete_secret(name)
+    }
 }
 
 pub fn load_provider_settings(
@@ -233,37 +281,42 @@ fn write_stored_provider_settings(
     fs::write(path, config_text).map_err(|error| format!("保存 AI Provider 设置失败：{error}"))
 }
 
+/// 默认全部关闭：资料只会发送给用户明确启用的服务。
 fn default_stored_providers() -> Vec<StoredAiProviderSettings> {
-    vec![
-        default_stored_provider(AiProviderKind::OpenAiCompatible),
-        StoredAiProviderSettings::from_config(AiProviderConfig::codex_cli()),
-        StoredAiProviderSettings::from_config(AiProviderConfig::claude_cli()),
+    [
+        AiProviderKind::OpenAiCompatible,
+        AiProviderKind::CodexCli,
+        AiProviderKind::ClaudeCli,
     ]
+    .map(default_stored_provider)
+    .into()
 }
 
 fn default_stored_provider(kind: AiProviderKind) -> StoredAiProviderSettings {
-    match kind {
-        AiProviderKind::OpenAiCompatible => StoredAiProviderSettings {
-            kind,
-            base_url: None,
-            has_api_key: false,
-            chat_model: None,
-            embedding_model: None,
-            command_template: None,
-            enabled: false,
+    StoredAiProviderSettings {
+        kind,
+        base_url: None,
+        has_api_key: false,
+        chat_model: None,
+        embedding_model: None,
+        command_template: match kind {
+            AiProviderKind::OpenAiCompatible => None,
+            AiProviderKind::CodexCli => Some(CODEX_COMMAND_TEMPLATE.into()),
+            AiProviderKind::ClaudeCli => Some(CLAUDE_COMMAND_TEMPLATE.into()),
         },
-        AiProviderKind::CodexCli => {
-            StoredAiProviderSettings::from_config(AiProviderConfig::codex_cli())
-        }
-        AiProviderKind::ClaudeCli => {
-            StoredAiProviderSettings::from_config(AiProviderConfig::claude_cli())
-        }
+        enabled: false,
     }
 }
 
 fn merge_with_defaults(stored: Vec<StoredAiProviderSettings>) -> Vec<StoredAiProviderSettings> {
     let mut merged = default_stored_providers();
-    for provider in stored {
+    for mut provider in stored {
+        if let Some((_, current)) = RETIRED_COMMAND_TEMPLATES
+            .iter()
+            .find(|(retired, _)| provider.command_template.as_deref() == Some(retired))
+        {
+            provider.command_template = Some((*current).into());
+        }
         if let Some(existing) = merged
             .iter_mut()
             .find(|existing| existing.kind == provider.kind)
@@ -283,21 +336,6 @@ fn normalize_optional(value: Option<String>) -> Option<String> {
 }
 
 impl StoredAiProviderSettings {
-    fn from_config(config: AiProviderConfig) -> Self {
-        Self {
-            kind: config.kind,
-            base_url: config.base_url,
-            has_api_key: config
-                .api_key
-                .as_ref()
-                .is_some_and(|secret| !secret.is_empty()),
-            chat_model: config.chat_model,
-            embedding_model: config.embedding_model,
-            command_template: config.command_template,
-            enabled: config.enabled,
-        }
-    }
-
     fn into_view(self, secret_store: &impl SecretStore) -> Result<AiProviderSettingsView, String> {
         let secret = if self.has_api_key {
             secret_store.read_secret(&api_key_secret_name(&self.kind))?

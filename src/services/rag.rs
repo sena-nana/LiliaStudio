@@ -78,6 +78,15 @@ pub struct ContextItem {
     pub score: f32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectDocument {
+    pub entity_type: String,
+    pub entity_id: String,
+    pub title: String,
+    pub aliases: Vec<String>,
+    pub text: String,
+}
+
 pub fn index_project_chunks(
     connection: &Connection,
     project_id: &str,
@@ -85,48 +94,63 @@ pub fn index_project_chunks(
 ) -> rusqlite::Result<Vec<DocumentChunkRecord>> {
     delete_inactive_source_chunks(connection, project_id)?;
 
-    for entry in EntryRepository::new(connection).list_active(project_id)? {
+    for document in project_documents(connection, project_id)? {
         index_source_document(
             connection,
             project_id,
-            "entry",
-            &entry.id,
-            &entry_document_text(&entry),
-            max_chars,
-        )?;
-    }
-    for character in CharacterRepository::new(connection).list_active(project_id)? {
-        index_source_document(
-            connection,
-            project_id,
-            "character",
-            &character.id,
-            &character_document_text(&character),
-            max_chars,
-        )?;
-    }
-    for event in EventRepository::new(connection).list_active(project_id)? {
-        index_source_document(
-            connection,
-            project_id,
-            "event",
-            &event.id,
-            &event_document_text(&event),
-            max_chars,
-        )?;
-    }
-    for axiom in AxiomRepository::new(connection).list_active(project_id)? {
-        index_source_document(
-            connection,
-            project_id,
-            "axiom",
-            &axiom.id,
-            &axiom_document_text(&axiom),
+            &document.entity_type,
+            &document.entity_id,
+            &document.text,
             max_chars,
         )?;
     }
 
     list_project_chunks(connection, project_id)
+}
+
+/// 项目内每个活动对象对应一份检索文档，向量索引和助手上下文共用。
+pub fn project_documents(
+    connection: &Connection,
+    project_id: &str,
+) -> rusqlite::Result<Vec<ProjectDocument>> {
+    let mut documents = Vec::new();
+    for entry in EntryRepository::new(connection).list_active(project_id)? {
+        documents.push(ProjectDocument {
+            text: entry_document_text(&entry),
+            entity_type: "entry".into(),
+            entity_id: entry.id,
+            title: entry.title,
+            aliases: Vec::new(),
+        });
+    }
+    for character in CharacterRepository::new(connection).list_active(project_id)? {
+        documents.push(ProjectDocument {
+            text: character_document_text(&character),
+            entity_type: "character".into(),
+            entity_id: character.id,
+            title: character.name,
+            aliases: character.aliases,
+        });
+    }
+    for event in EventRepository::new(connection).list_active(project_id)? {
+        documents.push(ProjectDocument {
+            text: event_document_text(&event),
+            entity_type: "event".into(),
+            entity_id: event.id,
+            title: event.title,
+            aliases: Vec::new(),
+        });
+    }
+    for axiom in AxiomRepository::new(connection).list_active(project_id)? {
+        documents.push(ProjectDocument {
+            text: axiom_document_text(&axiom),
+            entity_type: "axiom".into(),
+            entity_id: axiom.id,
+            title: axiom.subject,
+            aliases: Vec::new(),
+        });
+    }
+    Ok(documents)
 }
 
 fn delete_inactive_source_chunks(
