@@ -28,6 +28,7 @@ use crate::{
         },
         entry::{Entry, EntryDraft, EntryRepository},
         event::{Event, EventDraft, EventParticipantDraft, EventRepository},
+        object_ref::{FieldLink, ObjectRef},
         project::{Project, ProjectDraft, ProjectRepository},
         relation::{EntityRef, Relation, RelationDraft, RelationRepository},
     },
@@ -50,7 +51,7 @@ use crate::{
             load_vector_candidates_for_model, rank_vector_candidates, upsert_embedding,
             RagIndexStatus, VectorMatch,
         },
-        references::sync_object,
+        references::{replace_links, set_link, sync_object},
         relation_workspace::{relation_suggestions, RelationSuggestion},
         sample::create_sample_project,
         search::{semantic_search_results, SearchResult},
@@ -198,6 +199,7 @@ impl Studio {
         &self,
         id: Option<&str>,
         mut draft: CharacterDraft,
+        links: &[FieldLink],
     ) -> Result<Character, String> {
         draft.name = required(&draft.name, "请填写姓名")?;
         self.write(|connection| {
@@ -206,8 +208,10 @@ impl Studio {
                 Some(id) => characters.update(id, draft),
                 None => characters.create(draft),
             }?;
-            sync_object(connection, &entity("character", &saved.id))?;
-            Ok(saved)
+            let source = entity("character", &saved.id);
+            replace_links(connection, &saved.project_id, &source, links)?;
+            sync_object(connection, &source)?;
+            characters.get(&saved.id).map(|item| item.unwrap_or(saved))
         })
     }
 
@@ -216,6 +220,7 @@ impl Studio {
         id: Option<&str>,
         mut draft: EventDraft,
         participants: Vec<EventParticipantDraft>,
+        links: &[FieldLink],
     ) -> Result<Event, String> {
         draft.title = required(&draft.title, "请填写标题")?;
         self.write(|connection| {
@@ -224,12 +229,19 @@ impl Studio {
                 Some(id) => events.update(id, draft, participants),
                 None => events.create(draft, participants),
             }?;
-            sync_object(connection, &entity("event", &saved.id))?;
-            Ok(saved)
+            let source = entity("event", &saved.id);
+            replace_links(connection, &saved.project_id, &source, links)?;
+            sync_object(connection, &source)?;
+            events.get(&saved.id).map(|item| item.unwrap_or(saved))
         })
     }
 
-    pub fn save_axiom(&self, id: Option<&str>, mut draft: AxiomDraft) -> Result<Axiom, String> {
+    pub fn save_axiom(
+        &self,
+        id: Option<&str>,
+        mut draft: AxiomDraft,
+        links: &[FieldLink],
+    ) -> Result<Axiom, String> {
         draft.subject = required(&draft.subject, "请填写主语")?;
         self.write(|connection| {
             let axioms = AxiomRepository::new(connection);
@@ -237,8 +249,25 @@ impl Studio {
                 Some(id) => axioms.update(id, draft),
                 None => axioms.create(draft),
             }?;
-            sync_object(connection, &entity("axiom", &saved.id))?;
-            Ok(saved)
+            let source = entity("axiom", &saved.id);
+            replace_links(connection, &saved.project_id, &source, links)?;
+            sync_object(connection, &source)?;
+            axioms.get(&saved.id).map(|item| item.unwrap_or(saved))
+        })
+    }
+
+    /// 把字段里已有的文字改为引用，来自审计的建议。
+    pub fn link_fields(&self, project_id: &str, links: &[ObjectRef]) -> Result<(), String> {
+        self.write(|connection| {
+            links.iter().try_for_each(|link| {
+                set_link(
+                    connection,
+                    project_id,
+                    &link.source,
+                    &link.field,
+                    Some(&link.target),
+                )
+            })
         })
     }
 

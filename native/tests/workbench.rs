@@ -388,3 +388,59 @@ fn escape_closes_the_mention_menu_and_keeps_the_text() {
     assert!(body.objects().is_empty());
     assert!(body.text().ends_with("@艾\n"), "{}", body.text());
 }
+
+#[test]
+fn choosing_an_object_for_a_field_links_it_until_the_text_changes() {
+    let mut bench = Bench::sample();
+    let faction = |bench: &Bench, name: &str| {
+        let stored = bench.stored();
+        let item = stored
+            .characters
+            .into_iter()
+            .find(|item| item.name == name)
+            .unwrap();
+        let link = stored
+            .references
+            .into_iter()
+            .find(|link| link.field == "faction" && link.source.entity_id == item.id);
+        (item.faction, link.is_some())
+    };
+    bench.click("角色");
+    bench.click("罗恩");
+    bench.fill("阵营", "银港");
+    let candidate = bench
+        .nodes()
+        .into_iter()
+        .filter_map(|node| node.label)
+        .find(|label| label.starts_with("银港商会") && label.contains("词条"))
+        .unwrap();
+    bench.click(&candidate);
+    bench.click("保存");
+    assert_eq!(faction(&bench, "罗恩"), ("银港商会".into(), true));
+
+    bench.click("打开 银港商会");
+    bench.assert_sees("被引用 2");
+    bench.fill("标题", "银港总商会");
+    bench.click("保存");
+    assert_eq!(faction(&bench, "罗恩"), ("银港总商会".into(), true));
+
+    bench.click("罗恩");
+    bench.fill("阵营", "独行");
+    bench.click("保存");
+    assert_eq!(faction(&bench, "罗恩"), ("独行".into(), false));
+}
+
+#[test]
+fn audit_turns_matching_text_into_a_link() {
+    let mut bench = Bench::sample();
+    bench.click("角色");
+    bench.click("罗恩");
+    bench.fill("阵营", "银港商会");
+    bench.click("保存");
+    let links = bench.stored().references.len();
+    bench.click("审计");
+    bench.assert_sees("阵营可以改为引用");
+    bench.click("改为引用");
+    assert_eq!(bench.stored().references.len(), links + 1);
+    assert!(!bench.sees("阵营可以改为引用"));
+}

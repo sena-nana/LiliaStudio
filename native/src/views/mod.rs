@@ -6,6 +6,7 @@ mod dialogs;
 mod graph;
 mod growth;
 mod library;
+mod links;
 pub mod mentions;
 mod panel;
 mod relations;

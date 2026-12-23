@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use ameya_core::domain::relation::EntityRef;
+use ameya_core::domain::{object_ref::LINK_FIELDS, relation::EntityRef};
 use nana_ui::{
     css,
     runtime::{
@@ -18,8 +18,9 @@ use nana_ui::{
 };
 
 use super::{
-    captioned, dock, group, line_input, list_row, mentions, muted, object_picker, page_column,
-    page_title, passage, primary, property, quiet, raised, text_property, titlebar, typed, Msg,
+    captioned, dock, group, line_input, links::property_link, list_row, mentions, muted,
+    object_picker, page_column, page_title, passage, primary, property, quiet, raised,
+    text_property, titlebar, typed, Msg,
 };
 use crate::{
     forms::{
@@ -228,7 +229,13 @@ fn character(ui: Ui) -> AnyView {
             (),
             (
                 text_property("姓名", "角色姓名", form.name()),
-                text_property("阵营", "所属势力", form.faction()),
+                property_link(
+                    ui,
+                    "所属势力",
+                    &LINK_FIELDS[0],
+                    form.faction(),
+                    form.links(),
+                ),
                 text_property("别名", "用逗号分隔", form.aliases()),
                 text_property("标签", "用逗号分隔", form.tags()),
             ),
@@ -251,7 +258,13 @@ fn event(ui: Ui) -> AnyView {
             (
                 text_property("标题", "发生了什么", form.title()),
                 text_property("时间", "例如：北境历 312 年冬", form.time_label()),
-                text_property("地点", "发生在哪里", form.location()),
+                property_link(
+                    ui,
+                    "发生在哪里",
+                    &LINK_FIELDS[1],
+                    form.location(),
+                    form.links(),
+                ),
                 text_property("开始", "可选", form.start_label()),
                 text_property("结束", "可选", form.end_label()),
                 number("时间线顺序", "数字越小越早", form.sort_key()),
@@ -386,9 +399,21 @@ fn axiom(ui: Ui) -> AnyView {
             "主张",
             (),
             (
-                text_property("主语", "例如：法术", form.subject()),
+                property_link(
+                    ui,
+                    "例如：法术",
+                    &LINK_FIELDS[2],
+                    form.subject(),
+                    form.links(),
+                ),
                 text_property("谓语", "例如：消耗", form.predicate()),
-                text_property("宾语", "例如：施法者的记忆", form.object()),
+                property_link(
+                    ui,
+                    "例如：施法者的记忆",
+                    &LINK_FIELDS[3],
+                    form.object(),
+                    form.links(),
+                ),
             ),
         ),
         passage(
@@ -402,7 +427,13 @@ fn axiom(ui: Ui) -> AnyView {
             (),
             (
                 text_property("适用时间", "留空表示始终成立", form.scope_time()),
-                text_property("适用地点", "留空表示处处成立", form.scope_location()),
+                property_link(
+                    ui,
+                    "留空表示处处成立",
+                    &LINK_FIELDS[4],
+                    form.scope_location(),
+                    form.links(),
+                ),
                 number("确定度", "0 到 1，低于 1 表示传闻或推测", form.certainty()),
                 text_property("标签", "用逗号分隔", form.tags()),
             ),

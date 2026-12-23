@@ -9,6 +9,7 @@ use ameya_core::{
         entry::{Entry, EntryDraft},
         entry_rich_text::{entry_rich_text_to_plain_text, normalize_entry_rich_text},
         event::{Event, EventDraft, EventParticipant, EventParticipantDraft},
+        object_ref::FieldLink,
         relation::{EntityRef, Relation, RelationDraft},
     },
 };
@@ -106,6 +107,7 @@ pub struct CharacterForm {
     pub name: String,
     pub aliases: String,
     pub faction: String,
+    pub links: Vec<FieldLink>,
     pub tags: String,
     pub summary: String,
     pub appearance: String,
@@ -115,8 +117,9 @@ pub struct CharacterForm {
 }
 
 impl CharacterForm {
-    pub fn load(character: &Character) -> Self {
+    pub fn load(character: &Character, links: Vec<FieldLink>) -> Self {
         Self {
+            links,
             name: character.name.clone(),
             aliases: join_list(&character.aliases),
             faction: character.faction.clone(),
@@ -153,6 +156,7 @@ pub struct EventForm {
     pub start_label: String,
     pub end_label: String,
     pub location: String,
+    pub links: Vec<FieldLink>,
     pub importance: f64,
     pub tags: String,
     pub description: String,
@@ -167,8 +171,9 @@ pub struct ParticipantForm {
 }
 
 impl EventForm {
-    pub fn load(event: &Event, participants: &[EventParticipant]) -> Self {
+    pub fn load(event: &Event, participants: &[EventParticipant], links: Vec<FieldLink>) -> Self {
         Self {
+            links,
             title: event.title.clone(),
             time_label: event.time_label.clone(),
             sort_key: event.sort_key as f64,
@@ -227,14 +232,16 @@ pub struct AxiomForm {
     pub object: String,
     pub scope_time: String,
     pub scope_location: String,
+    pub links: Vec<FieldLink>,
     pub certainty: f64,
     pub natural_language: String,
     pub tags: String,
 }
 
 impl AxiomForm {
-    pub fn load(axiom: &Axiom) -> Self {
+    pub fn load(axiom: &Axiom, links: Vec<FieldLink>) -> Self {
         Self {
+            links,
             subject: axiom.subject.clone(),
             predicate: axiom.predicate.clone(),
             object: axiom.object.clone(),

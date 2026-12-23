@@ -472,7 +472,7 @@ fn saving_an_event_keeps_its_participants() {
     };
     assert_eq!(
         studio
-            .save_event(Some(&event.id), draft.clone(), participants.clone())
+            .save_event(Some(&event.id), draft.clone(), participants.clone(), &[])
             .unwrap_err(),
         "请填写标题"
     );
@@ -481,7 +481,7 @@ fn saving_an_event_keeps_its_participants() {
         ..draft
     };
     studio
-        .save_event(Some(&event.id), draft, participants)
+        .save_event(Some(&event.id), draft, participants, &[])
         .unwrap();
     let after = studio.snapshot(&fixture.project_id).unwrap();
     assert_eq!(after.participants.len(), snapshot.participants.len());

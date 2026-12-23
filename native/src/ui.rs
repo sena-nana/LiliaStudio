@@ -4,7 +4,12 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use ameya_core::{
     ai::settings::AiProviderKind,
-    domain::{event::Event, project::Project, relation::EntityRef},
+    domain::{
+        event::Event,
+        object_ref::{FieldLink, MENTION_FIELD},
+        project::Project,
+        relation::EntityRef,
+    },
     services::{
         audit::AuditIssue,
         jobs::{AiJob, AiJobLog},
@@ -272,6 +277,7 @@ pub struct Ui {
     pub graph_kinds: Signal<Vec<Kind>>,
     pub graph_focus: Signal<Option<EntityRef>>,
     pub graph_nearby: Signal<bool>,
+    pub graph_mentions: Signal<bool>,
     /// `None` 表示自动适应画布，用户平移或缩放后固定下来。
     pub graph_viewport: Signal<Option<GraphViewport>>,
     pub graph_moved: Signal<BTreeMap<String, (f32, f32)>>,
@@ -341,6 +347,7 @@ impl Ui {
             graph_kinds: signal(Kind::ALL.to_vec()),
             graph_focus: signal(None),
             graph_nearby: signal(false),
+            graph_mentions: signal(false),
             graph_viewport: signal(None),
             graph_moved: signal(BTreeMap::new()),
             timeline_who: signal(Some("".into())),
@@ -455,17 +462,21 @@ impl Ui {
                 }
                 Some(Kind::Character) => {
                     if let Some(item) = library.characters.iter().find(|item| item.id == *id) {
-                        forms.character = CharacterForm::load(item);
+                        forms.character = CharacterForm::load(item, field_links(library, entity));
                     }
                 }
                 Some(Kind::Event) => {
                     if let Some(event) = library.events.iter().find(|item| item.id == *id) {
-                        forms.event = EventForm::load(event, &library.participants);
+                        forms.event = EventForm::load(
+                            event,
+                            &library.participants,
+                            field_links(library, entity),
+                        );
                     }
                 }
                 Some(Kind::Axiom) => {
                     if let Some(axiom) = library.axioms.iter().find(|item| item.id == *id) {
-                        forms.axiom = AxiomForm::load(axiom);
+                        forms.axiom = AxiomForm::load(axiom, field_links(library, entity));
                     }
                 }
                 None => {}
@@ -479,6 +490,18 @@ impl Default for Ui {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn field_links(library: &LibraryProjectSnapshot, source: &EntityRef) -> Vec<FieldLink> {
+    library
+        .references
+        .iter()
+        .filter(|item| item.source == *source && item.field != MENTION_FIELD)
+        .map(|item| FieldLink {
+            field: item.field.clone(),
+            target: item.target.clone(),
+        })
+        .collect()
 }
 
 fn next_sort_key(events: &[Event]) -> i64 {
@@ -515,12 +538,17 @@ pub fn objects(library: &LibraryProjectSnapshot) -> Vec<ObjectRow> {
                     || (kind == Kind::Event && item.event_id == id)
             })
             .count();
+        let references = library
+            .references
+            .iter()
+            .filter(|item| item.source == entity || item.target == entity)
+            .count();
         ObjectRow {
             entity,
             kind,
             title: title.into(),
             note: note.into(),
-            links: relations + participations,
+            links: relations + participations + references,
             text: text.to_lowercase(),
         }
     };
@@ -600,6 +628,30 @@ pub fn objects(library: &LibraryProjectSnapshot) -> Vec<ObjectRow> {
         )
     }));
     rows
+}
+
+/// 名称或别名包含 `query` 的对象，名称以它开头的排在前面。规则没有名称，当前对象不列出。
+/// `query` 须为小写。
+pub fn matching(ui: Ui, query: &str) -> Vec<ObjectRow> {
+    let current = ui.current();
+    ui.library.with(|library| {
+        let alias = |entity: &EntityRef| {
+            library.characters.iter().any(|character| {
+                character.id == entity.entity_id
+                    && character
+                        .aliases
+                        .iter()
+                        .any(|alias| alias.to_lowercase().contains(query))
+            })
+        };
+        let mut found: Vec<_> = objects(library)
+            .into_iter()
+            .filter(|row| row.kind != Kind::Axiom && Some(&row.entity) != current.as_ref())
+            .filter(|row| row.title.to_lowercase().contains(query) || alias(&row.entity))
+            .collect();
+        found.sort_by_key(|row| !row.title.to_lowercase().starts_with(query));
+        found
+    })
 }
 
 pub fn title_of(library: &LibraryProjectSnapshot, entity: &EntityRef) -> Option<String> {

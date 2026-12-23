@@ -12,10 +12,14 @@ use crate::domain::{
     entry::{Entry, EntryDraft, EntryRepository},
     entry_rich_text::{normalize_entry_rich_text, rewrite_mentions},
     event::{Event, EventDraft, EventParticipant, EventParticipantDraft, EventRepository},
+    object_ref::{ObjectRef, ObjectRefRepository, MENTION_FIELD},
     project::{Project, ProjectDraft, ProjectRepository},
     relation::{EntityRef, Relation, RelationDraft, RelationRepository},
 };
-use crate::services::{character_growth::list_growth_workspace, references::sync_mentions};
+use crate::services::{
+    character_growth::list_growth_workspace,
+    references::{set_link, sync_mentions},
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -32,6 +36,9 @@ pub struct ProjectArchive {
     pub participants: Vec<EventParticipant>,
     #[serde(default)]
     pub trait_deltas: Vec<CharacterTraitDeltaRecord>,
+    /// 字段引用；正文引用随正文保存，不重复写出。
+    #[serde(default)]
+    pub links: Vec<ObjectRef>,
 }
 
 pub const ARCHIVE_VERSION: u32 = 3;
@@ -72,6 +79,11 @@ pub fn export_project(
         relations: RelationRepository::new(connection).list_project(project_id)?,
         participants: EventRepository::new(connection).list_project_participants(project_id)?,
         trait_deltas: list_growth_workspace(connection, project_id)?.records,
+        links: ObjectRefRepository::new(connection)
+            .list_project(project_id)?
+            .into_iter()
+            .filter(|reference| reference.field != MENTION_FIELD)
+            .collect(),
         project,
     })
 }
@@ -239,6 +251,16 @@ pub fn import_project(
         };
         entries.set_documents(&id, &remap(&entry.summary), &remap(&entry.body))?;
         sync_mentions(connection, &EntityRef::entry(id))?;
+    }
+
+    for link in archive.links {
+        let (Some(source), Some(target)) = (
+            remap_entity_ref(link.source, &id_map),
+            remap_entity_ref(link.target, &id_map),
+        ) else {
+            continue;
+        };
+        set_link(connection, &project.id, &source, &link.field, Some(&target))?;
     }
 
     let relations = RelationRepository::new(connection);

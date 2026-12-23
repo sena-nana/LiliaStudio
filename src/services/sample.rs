@@ -13,7 +13,10 @@ use crate::{
         project::{Project, ProjectDraft, ProjectRepository},
         relation::{EntityRef, RelationDraft, RelationRepository},
     },
-    services::{character_growth::create_trait_delta_record, references::sync_mentions},
+    services::{
+        character_growth::create_trait_delta_record,
+        references::{set_link, sync_mentions},
+    },
 };
 
 pub fn create_sample_project(connection: &Connection) -> rusqlite::Result<Project> {
@@ -101,13 +104,13 @@ pub fn create_sample_project(connection: &Connection) -> rusqlite::Result<Projec
         &[(&erin, "指挥官"), (&sela, "谈判代表")],
     )?;
 
+    let ward = sample.axiom(
+        "城墙护符",
+        "依赖",
+        "月光金属",
+        "城墙护符必须用月光金属灌注才能生效。",
+    )?;
     for (subject, predicate, object, language) in [
-        (
-            "城墙护符",
-            "依赖",
-            "月光金属",
-            "城墙护符必须用月光金属灌注才能生效。",
-        ),
         (
             "银港",
             "冬季状态",
@@ -145,6 +148,13 @@ pub fn create_sample_project(connection: &Connection) -> rusqlite::Result<Projec
                 reason: reason.into(),
             },
         )?;
+    }
+    for (source, field, target) in [
+        (&sela, "faction", &guild),
+        (&theft, "location", &wall),
+        (&ward, "object", &metal),
+    ] {
+        set_link(connection, &project.id, source, field, Some(target))?;
     }
     sample.mention(&metal, &wall, "北方城墙")?;
     sample.mention(&wall, &metal, "月光金属")?;
@@ -282,7 +292,7 @@ impl Sample<'_> {
         predicate: &str,
         object: &str,
         language: &str,
-    ) -> rusqlite::Result<()> {
+    ) -> rusqlite::Result<EntityRef> {
         AxiomRepository::new(self.connection)
             .create(AxiomDraft {
                 project_id: self.project_id.into(),
@@ -297,7 +307,7 @@ impl Sample<'_> {
                 natural_language: language.into(),
                 tags: vec![],
             })
-            .map(drop)
+            .map(|axiom| entity("axiom", axiom.id))
     }
 
     fn relation(

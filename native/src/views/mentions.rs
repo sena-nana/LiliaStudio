@@ -1,7 +1,9 @@
 //! 正文编辑器和 `@` 引用：输入 `@` 后在正文框底部列出对象，
 //! 选中的对象由 `app.rs` 插入，这里只维护正在输入的引用。
 
-use ameya_core::domain::relation::EntityRef;
+use std::collections::HashSet;
+
+use ameya_core::domain::{object_ref::MENTION_FIELD, relation::EntityRef};
 use nana_ui::{
     code_editor::{RichTextEditor, RichTextEditorEvent},
     css,
@@ -21,7 +23,7 @@ use super::{captioned, list_row, muted, Msg};
 use crate::{
     forms::{EntryFormStoreFields, FormsStoreFields},
     rich_convert::{end_headings_at_line_breaks, tint_mentions, untint_mentions},
-    ui::{entity_key, objects, send, title_of, Kind, Ui},
+    ui::{entity_key, matching, send, title_of, Ui},
 };
 
 const MENU_ROWS: usize = 5;
@@ -57,35 +59,15 @@ impl Mention {
     }
 }
 
-/// 名称或别名符合的对象，名称以输入开头的排在前面。规则没有名称，不能引用。
 pub fn candidates(ui: Ui) -> Vec<(EntityRef, String, &'static str)> {
     let Some(mention) = ui.mention.get().filter(|mention| !mention.dismissed) else {
         return Vec::new();
     };
-    let current = ui.current();
-    let query = &mention.query;
-    ui.library.with(|library| {
-        let alias = |entity: &EntityRef| {
-            library.characters.iter().any(|character| {
-                character.id == entity.entity_id
-                    && character
-                        .aliases
-                        .iter()
-                        .any(|alias| alias.to_lowercase().contains(query))
-            })
-        };
-        let mut found: Vec<_> = objects(library)
-            .into_iter()
-            .filter(|row| row.kind != Kind::Axiom && Some(&row.entity) != current.as_ref())
-            .filter(|row| row.title.to_lowercase().contains(query) || alias(&row.entity))
-            .collect();
-        found.sort_by_key(|row| !row.title.to_lowercase().starts_with(query));
-        found.truncate(MENU_ROWS);
-        found
-            .into_iter()
-            .map(|row| (row.entity, row.title, row.kind.label()))
-            .collect()
-    })
+    matching(ui, &mention.query)
+        .into_iter()
+        .take(MENU_ROWS)
+        .map(|row| (row.entity, row.title, row.kind.label()))
+        .collect()
 }
 
 pub fn ink(theme: &CompiledTheme) -> [f32; 4] {
@@ -203,15 +185,18 @@ fn menu_key(ui: Ui, key: &str) -> bool {
 
 /// 正文引用的对象，以及提到当前对象的词条。
 pub fn references(ui: Ui) -> impl IntoView {
+    // 同一个对象可能在正文和字段里各引用一次，只列一行；字段引用在字段旁打开。
     let listed = move |outgoing: bool| {
         computed(move || {
             let Some(current) = ui.current() else {
                 return Vec::new();
             };
             ui.library.with(|library| {
+                let mut seen = HashSet::new();
                 library
                     .references
                     .iter()
+                    .filter(|item| !outgoing || item.field == MENTION_FIELD)
                     .filter_map(|item| {
                         let (own, other) = if outgoing {
                             (&item.source, &item.target)
@@ -221,6 +206,7 @@ pub fn references(ui: Ui) -> impl IntoView {
                         let title = (*own == current).then(|| title_of(library, other))??;
                         Some((other.clone(), title))
                     })
+                    .filter(|(other, _)| seen.insert(other.clone()))
                     .collect::<Vec<_>>()
             })
         })

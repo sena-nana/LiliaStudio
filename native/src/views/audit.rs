@@ -7,8 +7,8 @@ use nana_ui::{
     css, icons_tabler as tabler,
     runtime::{
         view::{
-            action_menu_item, column, computed, each, empty_state, settings_row, when, widget,
-            IntoView, SettingsRowElExt,
+            action_menu_item, column, computed, dynamic, each, empty_state, row, settings_row,
+            when, widget, IntoView, SettingsRowElExt,
         },
         ActionMenu, Activate, PopoverAlignment,
     },
@@ -62,12 +62,27 @@ fn level(ui: Ui, severity: AuditSeverity, name: &'static str) -> impl IntoView {
                 .collect::<Vec<AuditIssue>>()
         })
     });
+    let links = computed(move || {
+        issues.with(|issues| {
+            issues
+                .iter()
+                .filter_map(|issue| issue.link.clone())
+                .collect::<Vec<_>>()
+        })
+    });
     when(
         move || issues.with(|issues| !issues.is_empty()),
         move || {
             group(
                 move || format!("{name} {}", issues.with(Vec::len)),
-                (),
+                dynamic(links, |links| {
+                    (links.len() > 1).then(|| {
+                        row_action(
+                            format!("全部改为引用 {}", links.len()),
+                            Msg::LinkFields(links.clone()),
+                        )
+                    })
+                }),
                 each(
                     issues,
                     |issue| {
@@ -128,5 +143,14 @@ fn issue(issue: AuditIssue) -> impl IntoView {
     };
     settings_row(Arc::<str>::from(issue.title))
         .hint((!hint.is_empty()).then(|| Arc::from(hint)))
-        .control(open)
+        .control(
+            row()
+                .css(css! { gap: theme(space-xs); align-items: center; })
+                .children((
+                    issue
+                        .link
+                        .map(|link| row_action("改为引用", Msg::LinkFields(vec![link]))),
+                    open,
+                )),
+        )
 }

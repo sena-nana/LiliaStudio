@@ -6,6 +6,61 @@ use super::relation::EntityRef;
 /// 正文里的 `@` 引用；这类行由正文派生，不单独编辑。
 pub const MENTION_FIELD: &str = "mention";
 
+/// 可以指向对象的文字字段。文字列始终保存显示用的名称，引用另存一行。
+#[derive(Debug)]
+pub struct LinkField {
+    pub source_type: &'static str,
+    pub name: &'static str,
+    pub label: &'static str,
+    pub(crate) table: &'static str,
+    targets: &'static [&'static str],
+}
+
+const PLACES: &[&str] = &["entry"];
+const ANYTHING: &[&str] = &["entry", "character", "event"];
+
+pub const LINK_FIELDS: [LinkField; 5] = [
+    link_field("character", "faction", "阵营", "characters", PLACES),
+    link_field("event", "location", "地点", "events", PLACES),
+    link_field("axiom", "subject", "主语", "axioms", ANYTHING),
+    link_field("axiom", "object", "宾语", "axioms", ANYTHING),
+    link_field("axiom", "scope_location", "适用地点", "axioms", PLACES),
+];
+
+const fn link_field(
+    source_type: &'static str,
+    name: &'static str,
+    label: &'static str,
+    table: &'static str,
+    targets: &'static [&'static str],
+) -> LinkField {
+    LinkField {
+        source_type,
+        name,
+        label,
+        table,
+        targets,
+    }
+}
+
+impl LinkField {
+    pub fn find(source_type: &str, name: &str) -> Option<&'static Self> {
+        LINK_FIELDS
+            .iter()
+            .find(|field| field.source_type == source_type && field.name == name)
+    }
+
+    pub fn accepts(&self, target: &EntityRef) -> bool {
+        self.targets.contains(&target.entity_type.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldLink {
+    pub field: String,
+    pub target: EntityRef,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub struct ObjectRef {

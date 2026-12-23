@@ -98,6 +98,34 @@ fn areas(theme: ThemePreference, tag: &str) {
     }
 }
 
+fn links(theme: ThemePreference, tag: &str) {
+    let mut bench = Bench::with_ai(theme);
+    bench.click("矿脉失窃");
+    shot(&mut bench, tag, "link-field");
+    bench.click("罗恩");
+    bench.fill("阵营", "银");
+    shot(&mut bench, tag, "link-candidates");
+    bench.fill("阵营", "银港商会");
+    bench.click("保存");
+    bench.click("审计");
+    shot(&mut bench, tag, "link-audit");
+    bench.click("图谱");
+    bench.click("显示提到");
+    shot(&mut bench, tag, "link-graph");
+}
+
+#[test]
+#[ignore = "生成供人工检查的截图"]
+fn links_light() {
+    links(ThemePreference::Light, "light");
+}
+
+#[test]
+#[ignore = "生成供人工检查的截图"]
+fn links_dark() {
+    links(ThemePreference::Dark, "dark");
+}
+
 #[test]
 #[ignore = "生成供人工检查的截图"]
 fn library_light() {

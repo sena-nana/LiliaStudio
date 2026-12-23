@@ -333,12 +333,12 @@ impl<S: StudioSource> AmeyaApp<S> {
                     .map(|saved| saved.id)
             }
             Kind::Character => studio
-                .save_character(id, forms.character.draft(&project))
+                .save_character(id, forms.character.draft(&project), &forms.character.links)
                 .map(|saved| saved.id),
             Kind::Event => {
                 let (draft, participants) = forms.event.draft(&project);
                 studio
-                    .save_event(id, draft, participants)
+                    .save_event(id, draft, participants, &forms.event.links)
                     .map(|saved| saved.id)
             }
             Kind::Axiom => {
@@ -347,7 +347,11 @@ impl<S: StudioSource> AmeyaApp<S> {
                     .iter()
                     .find(|item| Some(item.id.as_str()) == id);
                 studio
-                    .save_axiom(id, forms.axiom.draft(&project, original))
+                    .save_axiom(
+                        id,
+                        forms.axiom.draft(&project, original),
+                        &forms.axiom.links,
+                    )
                     .map(|saved| saved.id)
             }
         })
@@ -1063,6 +1067,13 @@ impl<S: StudioSource> AmeyaApp<S> {
             }
             Msg::CloseRelation => self.ui.relation_open.set(false),
             Msg::SaveRelation => self.save_relation()?,
+            Msg::LinkFields(links) => {
+                let project = self.project_id()?;
+                self.studio()?.link_fields(&project, &links)?;
+                self.load_library()?;
+                self.edit(self.ui.selection.get_untracked());
+                self.notify(format!("已改为引用 {} 处", links.len()), ToastTone::Success);
+            }
             Msg::DeleteRelation(id) => {
                 self.studio()?.delete_relation(&id)?;
                 self.ui.relation_open.set(false);

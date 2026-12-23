@@ -3,7 +3,11 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    domain::{entry_rich_text::entry_rich_text_to_plain_text, relation::EntityRef},
+    domain::{
+        entry_rich_text::entry_rich_text_to_plain_text,
+        object_ref::{LinkField, ObjectRef, MENTION_FIELD},
+        relation::EntityRef,
+    },
     logic::{
         conflict::{detect_conflicts, Fact},
         repair::suggest_repairs,
@@ -27,6 +31,8 @@ pub struct AuditIssue {
     pub detail: String,
     pub targets: Vec<AuditTarget>,
     pub suggestions: Vec<String>,
+    /// 确认后可以直接转换的字段引用。
+    pub link: Option<ObjectRef>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -41,6 +47,7 @@ pub fn audit_snapshot(snapshot: &LibraryProjectSnapshot) -> Vec<AuditIssue> {
     axiom_conflicts(snapshot, &titles, &mut issues);
     dangling_links(snapshot, &titles, &mut issues);
     dangling_mentions(snapshot, &titles, &mut issues);
+    linkable_fields(snapshot, &titles, &mut issues);
     incomplete_objects(snapshot, &mut issues);
     isolated_objects(snapshot, &titles, &mut issues);
     issues.sort_by_key(|issue| issue.severity);
@@ -126,6 +133,7 @@ fn axiom_conflicts(
                 })
                 .collect(),
             suggestions,
+            link: None,
         });
     }
 }
@@ -157,6 +165,7 @@ fn dangling_links(
                 ),
                 targets: alive,
                 suggestions: vec!["在对象的关系页移除这条关系，或从回收站恢复另一端。".into()],
+                link: None,
             });
         }
     }
@@ -170,6 +179,7 @@ fn dangling_links(
                 detail: format!("「{event}」仍引用一个不存在的参与者"),
                 targets: vec![target("event", &participant.event_id, event)],
                 suggestions: vec!["编辑事件移除该参与者，或从回收站恢复。".into()],
+                link: None,
             });
         }
     }
@@ -188,13 +198,111 @@ fn dangling_mentions(
                 entity_type,
                 entity_id,
             } = &reference.source;
+            let place = LinkField::find(entity_type, &reference.field)
+                .map_or("正文", |field| field.label);
             issues.push(AuditIssue {
-                key: format!("mention:{entity_id}:{}", reference.target.entity_id),
+                key: format!(
+                    "{}:{entity_id}:{}",
+                    reference.field, reference.target.entity_id
+                ),
                 severity: AuditSeverity::Warning,
-                title: "正文引用了已删除的对象".into(),
-                detail: format!("「{source}」的正文仍在引用它"),
+                title: format!("{place}引用了已删除的对象"),
+                detail: format!("「{source}」的{place}仍在引用它"),
                 targets: vec![target(entity_type, entity_id, source)],
-                suggestions: vec!["编辑正文移除引用，或从回收站恢复对象。".into()],
+                suggestions: vec![format!("修改{place}移除引用，或从回收站恢复对象。")],
+                link: None,
+            });
+        }
+    }
+}
+
+/// 字段文字与唯一一个对象的名称或别名相同，但还没有引用它。
+fn linkable_fields(
+    snapshot: &LibraryProjectSnapshot,
+    titles: &Titles,
+    issues: &mut Vec<AuditIssue>,
+) {
+    let characters = snapshot.characters.iter().map(|item| {
+        (
+            ("character", &item.id, &item.name),
+            [("faction", &item.faction)].to_vec(),
+        )
+    });
+    let events = snapshot.events.iter().map(|item| {
+        (
+            ("event", &item.id, &item.title),
+            [("location", &item.location)].to_vec(),
+        )
+    });
+    let axioms = snapshot.axioms.iter().map(|item| {
+        (
+            ("axiom", &item.id, &item.subject),
+            [
+                ("subject", &item.subject),
+                ("object", &item.object),
+                ("scope_location", &item.scope_location),
+            ]
+            .to_vec(),
+        )
+    });
+    let mut names: HashMap<&str, HashSet<EntityRef>> = HashMap::new();
+    for ((entity_type, entity_id), title) in titles {
+        if entity_type != "axiom" {
+            names
+                .entry(title.trim())
+                .or_default()
+                .insert(target(entity_type, entity_id, title).entity);
+        }
+    }
+    for character in &snapshot.characters {
+        for alias in &character.aliases {
+            names
+                .entry(alias.trim())
+                .or_default()
+                .insert(target("character", &character.id, alias).entity);
+        }
+    }
+    let linked: HashSet<_> = snapshot
+        .references
+        .iter()
+        .filter(|reference| reference.field != MENTION_FIELD)
+        .map(|reference| (&reference.source, reference.field.as_str()))
+        .collect();
+    for ((entity_type, id, title), fields) in characters.chain(events).chain(axioms) {
+        let source = target(entity_type, id, title);
+        for (name, text) in fields {
+            let Some(field) = LinkField::find(entity_type, name) else {
+                continue;
+            };
+            let matches: Vec<_> = names
+                .get(text.trim())
+                .into_iter()
+                .flatten()
+                .filter(|entity| field.accepts(entity) && **entity != source.entity)
+                .collect();
+            let [found] = matches[..] else {
+                continue;
+            };
+            if text.trim().is_empty() || linked.contains(&(&source.entity, name)) {
+                continue;
+            }
+            let found_title = &titles[&(found.entity_type.clone(), found.entity_id.clone())];
+            issues.push(AuditIssue {
+                key: format!("linkable:{name}:{id}"),
+                severity: AuditSeverity::Hint,
+                title: format!("{}可以改为引用", field.label),
+                detail: format!(
+                    "「{title}」的{}写着“{}”，改为引用「{found_title}」后，对方改名时会一起更新",
+                    field.label,
+                    text.trim()
+                ),
+                targets: vec![source.clone()],
+                suggestions: Vec::new(),
+                link: Some(ObjectRef {
+                    source: source.entity.clone(),
+                    field: name.into(),
+                    target: found.clone(),
+                }),
             });
         }
     }
@@ -210,6 +318,7 @@ fn incomplete_objects(snapshot: &LibraryProjectSnapshot, issues: &mut Vec<AuditI
             detail: format!("「{title}」缺少{missing}"),
             targets: vec![target(entity_type, id, title)],
             suggestions: Vec::new(),
+            link: None,
         });
     };
     for entry in &snapshot.entries {
@@ -280,6 +389,7 @@ fn isolated_objects(
                 detail: format!("「{title}」未与其他对象建立关系"),
                 targets: vec![target(entity_type, id, title)],
                 suggestions: Vec::new(),
+                link: None,
             });
         }
     }

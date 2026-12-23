@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 
 use ameya_core::{
-    ai::settings::AiProviderKind, domain::relation::EntityRef, services::search::SearchResult,
+    ai::settings::AiProviderKind,
+    domain::{object_ref::ObjectRef, relation::EntityRef},
+    services::search::SearchResult,
     studio::ThemePreference,
 };
 use nana_ui::runtime::CommandPaletteEvent;
@@ -26,6 +28,9 @@ pub enum Msg {
 
     /// 用这个对象替换正文里正在输入的 `@名称`。
     InsertMention(EntityRef),
+
+    /// 把字段里已有的文字改为引用。
+    LinkFields(Vec<ObjectRef>),
 
     /// 离开未保存的编辑时，对话框给出的选择。
     Leave(LeaveChoice),
@@ -112,6 +117,7 @@ impl Msg {
                 | Self::UnarchiveProject(_)
                 | Self::ImportFrom(_)
                 | Self::SaveAnswer(_)
+                | Self::LinkFields(_)
                 | Self::CloseWindow
         )
     }

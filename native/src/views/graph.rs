@@ -2,7 +2,13 @@
 
 use std::sync::Arc;
 
-use ameya_core::domain::relation::EntityRef;
+use ameya_core::{
+    domain::{
+        object_ref::{LinkField, MENTION_FIELD},
+        relation::EntityRef,
+    },
+    services::library::LibraryProjectSnapshot,
+};
 use nana_ui::{
     css, icons_tabler as tabler,
     runtime::{
@@ -86,6 +92,9 @@ pub fn page(ui: Ui) -> impl IntoView {
                 .children((
                     kinds,
                     column().css(css! { flex-grow: 1; }),
+                    switch("显示提到")
+                        .width(Some(LengthSpec::Px(148.0)))
+                        .model(ui.graph_mentions),
                     switch("只看邻域")
                         .width(Some(LengthSpec::Px(148.0)))
                         .model(ui.graph_nearby)
@@ -218,7 +227,7 @@ pub fn node(ui: Ui, entity: EntityRef) -> impl IntoView {
 
 fn neighbours(ui: Ui, entity: &EntityRef) -> Vec<(String, EntityRef, String)> {
     ui.library.with(|library| {
-        edges(library)
+        edges(library, ui.graph_mentions.get())
             .into_iter()
             .filter_map(|(_, label, source, target, _)| {
                 let other = if source == *entity {
@@ -237,8 +246,8 @@ fn neighbours(ui: Ui, entity: &EntityRef) -> Vec<(String, EntityRef, String)> {
 
 type Edge = (String, String, EntityRef, EntityRef, bool);
 
-/// 显式关系与事件参与关系统一成图谱的边。
-fn edges(library: &ameya_core::services::library::LibraryProjectSnapshot) -> Vec<Edge> {
+/// 显式关系、事件参与和字段引用统一成图谱的边；正文里提到的对象按需显示。
+fn edges(library: &LibraryProjectSnapshot, mentions: bool) -> Vec<Edge> {
     let relations = library.relations.iter().map(|relation| {
         (
             relation.id.clone(),
@@ -261,14 +270,33 @@ fn edges(library: &ameya_core::services::library::LibraryProjectSnapshot) -> Vec
             true,
         )
     });
-    relations.chain(participants).collect()
+    let references = library
+        .references
+        .iter()
+        .filter(move |item| mentions || item.field != MENTION_FIELD)
+        .map(|item| {
+            let label = LinkField::find(&item.source.entity_type, &item.field)
+                .map_or("提到", |field| field.label);
+            (
+                format!(
+                    "{}:{}:{}",
+                    item.field, item.source.entity_id, item.target.entity_id
+                ),
+                label.to_string(),
+                item.source.clone(),
+                item.target.clone(),
+                true,
+            )
+        });
+    relations.chain(participants).chain(references).collect()
 }
 
 fn scene(ui: Ui) -> Scene {
     let kinds = ui.graph_kinds.get();
     let focus = ui.graph_focus.get().filter(|_| ui.graph_nearby.get());
+    let mentions = ui.graph_mentions.get();
     ui.library.with(|library| {
-        let edges = edges(library);
+        let edges = edges(library, mentions);
         let near = |entity: &EntityRef| match &focus {
             None => true,
             Some(focus) => {
