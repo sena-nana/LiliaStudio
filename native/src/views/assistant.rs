@@ -8,8 +8,8 @@ use nana_ui::{
     css,
     runtime::{
         view::{
-            callout, column, computed, dynamic, each, empty_state, list_item, row, segmented,
-            segmented_option, status_badge, text_area, when, widget, AnyView, Computed, IntoView,
+            callout, column, computed, divider, dynamic, each, empty_state, list_item, row,
+            status_badge, text_area, when, widget, AnyView, Computed, IntoView,
         },
         Activate, Icons, LengthSpec, NativeMarkdown, ScrollAxes, ScrollView, SearchDropdownEvent,
         SelectOption, StatusTone,
@@ -17,8 +17,8 @@ use nana_ui::{
 };
 
 use super::{
-    action, area_field, body, centered, choice, is, muted, object_picker, page_header, primary,
-    quiet, scroll, section, time, Msg,
+    action, area_field, body, card, centered, choice, muted, object_picker, page_header, primary,
+    quiet, scroll, section, split, switcher, tab, time, Msg,
 };
 use crate::{
     forms::ProvidersForm,
@@ -26,11 +26,6 @@ use crate::{
 };
 
 pub fn page(ui: Ui) -> impl IntoView {
-    let tab = move |label: &'static str, value: AssistantTab| {
-        segmented_option(label)
-            .selected(is(ui.assistant_tab, value))
-            .on_select(move || ui.assistant_tab.set(value))
-    };
     let providers = computed(move || {
         ui.saved_providers.with(|saved: &ProvidersForm| {
             AiProviderKind::ALL
@@ -45,19 +40,24 @@ pub fn page(ui: Ui) -> impl IntoView {
         page_header(
             "助手",
             row()
-                .css(css! { gap: 12px; align-items: center; })
+                .css(css! { gap: theme(space-xl); align-items: center; })
                 .children((
                     choice("AI 服务", providers, ui.provider).visible(move || !offline()),
-                    segmented().label(Some(Arc::from("助手模式"))).children((
-                        tab("对话", AssistantTab::Chat),
-                        tab("推演", AssistantTab::Simulation),
-                        tab("任务记录", AssistantTab::Jobs),
-                    )),
+                    switcher(
+                        "助手模式",
+                        [
+                            tab(AssistantTab::Chat, Icons::Sparkles, "对话"),
+                            tab(AssistantTab::Simulation, Icons::GitBranch, "推演"),
+                            tab(AssistantTab::Jobs, Icons::Activity, "任务记录"),
+                        ],
+                        ui.assistant_tab,
+                        move |tab| ui.assistant_tab.set(tab),
+                    ),
                 )),
         ),
         when(offline, || {
             row()
-                .css(css! { padding: 12px 24px 0 24px; width: 100%; })
+                .css(css! { padding: theme(space-xl) theme(space-page) 0 theme(space-page); width: 100%; })
                 .children(
                     callout(
                         Icons::About,
@@ -129,7 +129,7 @@ fn chat(ui: Ui, providers: Providers) -> impl IntoView {
                     .css(css! { flex-grow: 1; min-height: 0; width: 100%; height: 100%; })
                     .children(
                         column()
-                            .css(css! { padding: 16px 24px; width: 100%; max-width: 860px; })
+                            .css(css! { padding: theme(space-xxxl) theme(space-page); width: 100%; max-width: 860px; })
                             .children(each(turns, job_key, answer).gap(20)),
                     )
             },
@@ -152,11 +152,8 @@ fn composer(ui: Ui, providers: Providers) -> impl IntoView {
         })
     });
     let target = move || ui.ask_target.get().filter(|key| !key.is_empty());
-    column()
-        .css(css! {
-            gap: 8px; width: 100%; padding: 12px 24px 16px 24px; flex-shrink: 0;
-            border-top: 1px solid var(--nana-border-soft);
-        })
+    let fields = column()
+        .css(css! { gap: theme(space-md); width: 100%; padding: theme(space-xl) theme(space-page) theme(space-xxxl) theme(space-page); })
         .children((
             text_area()
                 .label(Some(Arc::from("问题")))
@@ -165,9 +162,10 @@ fn composer(ui: Ui, providers: Providers) -> impl IntoView {
                 .submit_on_enter(true)
                 .on_cx(send::<_, nana_ui::runtime::TextSubmitted>(Msg::Ask))
                 .width(Some(LengthSpec::Fill))
-                .height(Some(LengthSpec::Px(72.0))),
+                .height(Some(LengthSpec::Px(72.0)))
+                .css(css! { border-radius: theme(radius-lg); }),
             row()
-                .css(css! { gap: 8px; align-items: center; width: 100%; })
+                .css(css! { gap: theme(space-md); align-items: center; width: 100%; })
                 .children((
                     object_picker(ui, "围绕某个对象", |_, _| true, target).on(
                         move |event: &SearchDropdownEvent| {
@@ -187,7 +185,10 @@ fn composer(ui: Ui, providers: Providers) -> impl IntoView {
                             || ui.question.with(|question| question.trim().is_empty())
                     }),
                 )),
-        ))
+        ));
+    column()
+        .css(css! { width: 100%; flex-shrink: 0; })
+        .children((divider(), fields))
 }
 
 fn answer(job: AiJob) -> impl IntoView {
@@ -195,15 +196,12 @@ fn answer(job: AiJob) -> impl IntoView {
         Ok(JobInput::AgentChat { question, .. }) => question,
         _ => job.input_summary.clone(),
     };
-    column().css(css! { gap: 10px; width: 100%; }).children((
-        row()
-            .css(css! {
-                width: 100%; padding: 10px 14px;
-                background: var(--nana-subtle); border-radius: 8px;
-            })
-            .children(body(question)),
-        outcome(job),
-    ))
+    column()
+        .css(css! { gap: theme(space-lg); width: 100%; })
+        .children((
+            card(body(question)).css(css! { background: var(--nana-subtle); }),
+            outcome(job),
+        ))
 }
 
 /// 任务的当前结果：进行中显示状态，完成显示正文、引用和后续操作。
@@ -212,7 +210,7 @@ fn outcome(job: AiJob) -> AnyView {
         let (label, tone) = job_status(&job.status);
         let stopping = job.cancel_requested_at.is_some();
         return row()
-            .css(css! { gap: 8px; align-items: center; })
+            .css(css! { gap: theme(space-md); align-items: center; })
             .children((
                 status_badge(if stopping { "正在取消" } else { label }).tone(tone),
                 quiet("取消", Msg::CancelJob(job.id)).disabled(stopping),
@@ -237,18 +235,18 @@ fn outcome(job: AiJob) -> AnyView {
         .collect();
     let cited = (!references.is_empty()).then(|| {
         row()
-            .css(css! { gap: 6px; flex-wrap: wrap; align-items: center; width: 100%; })
+            .css(css! { gap: theme(space-sm); flex-wrap: wrap; align-items: center; width: 100%; })
             .children((muted("引用"), references))
     });
     let index = job.job_type == "embeddingIndex";
     let tools = (!index).then(|| {
-        row().css(css! { gap: 4px; }).children((
+        row().css(css! { gap: theme(space-xs); }).children((
             quiet("存为词条", Msg::SaveAnswer(job.id.clone())),
             quiet("重新生成", Msg::RetryJob(job.id.clone())),
         ))
     });
     column()
-        .css(css! { gap: 10px; width: 100%; })
+        .css(css! { gap: theme(space-lg); width: 100%; })
         .children((widget(markdown(&job.output_text)), cited, tools))
         .into_any()
 }
@@ -265,7 +263,7 @@ fn simulation(ui: Ui, providers: Providers) -> impl IntoView {
     let runs = of_type(ui, "simulation", true);
     scroll(
         column()
-            .css(css! { gap: 16px; padding: 16px 24px 24px 24px; width: 100%; max-width: 860px; })
+            .css(css! { gap: theme(space-xxxl); padding: theme(space-xxxl) theme(space-page) theme(space-page) theme(space-page); width: 100%; max-width: 860px; })
             .children((
                 muted("描述一个假设，助手会依据项目里的角色、规则和时间线推演后果，不会修改资料。"),
                 area_field("情境", "例如：如果罗恩拒绝出兵救援…", 84.0, ui.scenario),
@@ -282,16 +280,11 @@ fn simulation(ui: Ui, providers: Providers) -> impl IntoView {
                             || ui.scenario.with(|scenario| scenario.trim().is_empty())
                     })),
                 each(runs, job_key, |job: AiJob| {
-                    column()
-                        .css(css! {
-                            gap: 10px; width: 100%; padding-top: 16px;
-                            border-top: 1px solid var(--nana-border-soft);
-                        })
-                        .children((
-                            section(job.input_summary.clone()),
-                            muted(time(&job.created_at)),
-                            outcome(job),
-                        ))
+                    card(column().css(css! { gap: theme(space-lg); width: 100%; }).children((
+                        section(job.input_summary.clone()),
+                        muted(time(&job.created_at)),
+                        outcome(job),
+                    )))
                 })
                 .gap(16),
             )),
@@ -322,31 +315,22 @@ fn jobs(ui: Ui) -> impl IntoView {
             .on_cx(send::<_, Activate>(Msg::SelectJob(job.id)))
     })
     .gap(2);
-    row()
-        .css(css! { width: 100%; height: 100%; min-height: 0; })
-        .children((
-            column()
-                .css(css! {
-                    width: 340px; flex-shrink: 0; height: 100%; padding: 8px;
-                    border-right: 1px solid var(--nana-border-soft);
-                })
-                .children((
-                    when(
-                        move || ui.jobs.with(Vec::is_empty),
-                        || muted("还没有任务。提问、推演和建立索引都会记录在这里。"),
-                    ),
-                    scroll(list),
-                )),
-            column()
-                .css(css! { flex-grow: 1; flex-basis: 0; min-width: 0; height: 100%; })
-                .children(
-                    dynamic(selected, move |job: &Option<AiJob>| match job {
-                        None => centered(muted("选择一条任务查看结果和运行日志。")),
-                        Some(job) => job_detail(ui, job.clone()).into_any(),
-                    })
-                    .grow(),
+    split(
+        column()
+            .css(css! { width: 340px; flex-shrink: 0; height: 100%; padding: theme(space-md); })
+            .children((
+                when(
+                    move || ui.jobs.with(Vec::is_empty),
+                    || muted("还没有任务。提问、推演和建立索引都会记录在这里。"),
                 ),
-        ))
+                scroll(list),
+            )),
+        dynamic(selected, move |job: &Option<AiJob>| match job {
+            None => centered(muted("选择一条任务查看结果和运行日志。")),
+            Some(job) => job_detail(ui, job.clone()).into_any(),
+        })
+        .grow(),
+    )
 }
 
 fn job_detail(ui: Ui, job: AiJob) -> impl IntoView {
@@ -355,10 +339,10 @@ fn job_detail(ui: Ui, job: AiJob) -> impl IntoView {
         .map_or(job.provider_kind.clone(), |kind| kind.label().to_string());
     scroll(
         column()
-            .css(css! { gap: 12px; padding: 16px 24px; width: 100%; max-width: 860px; })
+            .css(css! { gap: theme(space-xl); padding: theme(space-xxxl) theme(space-page); width: 100%; max-width: 860px; })
             .children((
                 row()
-                    .css(css! { gap: 8px; align-items: center; })
+                    .css(css! { gap: theme(space-md); align-items: center; })
                     .children((status_badge(label).tone(tone), muted(provider))),
                 section(job.input_summary.clone()),
                 outcome(job),

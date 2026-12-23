@@ -18,7 +18,7 @@ pub fn sidebar(ui: Ui) -> impl IntoView {
     widget(SidebarFrame::new())
         .top(
             column()
-                .css(css! { gap: 6px; width: 100%; })
+                .css(css! { gap: theme(space-sm); width: 100%; })
                 .children((project_menu(ui), search_row())),
         )
         .body(navigation(ui))
@@ -50,7 +50,7 @@ fn project_menu(ui: Ui) -> impl IntoView {
     action_menu(label)
         .trigger(
             row()
-                .css(css! { gap: 8px; align-items: center; width: 160px; })
+                .css(css! { gap: theme(space-md); align-items: center; width: 160px; })
                 .children((
                     icon(Icons::Workspace),
                     column()
@@ -91,24 +91,26 @@ fn search_row() -> impl IntoView {
 }
 
 fn navigation(ui: Ui) -> impl IntoView {
-    column().css(css! { gap: 2px; width: 100%; }).children((
-        area_row(ui, Area::Library, || None),
-        Kind::ALL
-            .map(|kind| kind_row(ui, kind))
-            .into_iter()
-            .collect::<Vec<_>>(),
-        area_row(ui, Area::Graph, || None),
-        area_row(ui, Area::Timeline, || None),
-        area_row(ui, Area::Audit, move || {
-            let count = ui.issues.with(|issues| actionable_count(issues));
-            (count > 0).then(|| count.to_string())
-        }),
-        area_row(ui, Area::Assistant, move || {
-            ui.jobs
-                .with(|jobs| jobs.iter().any(AiJob::is_active))
-                .then(|| "运行中".into())
-        }),
-    ))
+    column()
+        .css(css! { gap: theme(space-xxs); width: 100%; })
+        .children((
+            area_row(ui, Area::Library, || None),
+            Kind::ALL
+                .map(|kind| kind_row(ui, kind))
+                .into_iter()
+                .collect::<Vec<_>>(),
+            area_row(ui, Area::Graph, || None),
+            area_row(ui, Area::Timeline, || None),
+            area_row(ui, Area::Audit, move || {
+                let count = ui.issues.with(|issues| actionable_count(issues));
+                (count > 0).then(|| count.to_string())
+            }),
+            area_row(ui, Area::Assistant, move || {
+                ui.jobs
+                    .with(|jobs| jobs.iter().any(AiJob::is_active))
+                    .then(|| "运行中".into())
+            }),
+        ))
 }
 
 fn area_row(

@@ -40,7 +40,7 @@ pub fn page(ui: Ui) -> impl IntoView {
         page_header(
             "时间线",
             row()
-                .css(css! { gap: 8px; align-items: center; })
+                .css(css! { gap: theme(space-md); align-items: center; })
                 .children((
                     choice("参与角色", who, ui.timeline_who),
                     action("新建事件", Msg::New(Kind::Event)),
@@ -60,7 +60,7 @@ pub fn page(ui: Ui) -> impl IntoView {
         ),
         scroll(
             column()
-                .css(css! { padding: 16px 24px 24px 24px; width: 100%; max-width: 860px; })
+                .css(css! { padding: theme(space-xxxl) theme(space-page) theme(space-page) theme(space-page); width: 100%; max-width: 860px; })
                 .children(each(moments, |moment| moment.clone(), card).gap(4)),
         ),
     ))
@@ -74,16 +74,16 @@ fn card(moment: Moment) -> impl IntoView {
         .join(" · ");
     let details = (!details.is_empty()).then(|| muted(details));
     let outcome = (!moment.outcome.is_empty()).then(|| body(moment.outcome));
-    row().css(css! { gap: 16px; width: 100%; align-items: stretch; }).children((
+    row().css(css! { gap: theme(space-xxxl); width: 100%; align-items: stretch; }).children((
         column()
             .css(css! { width: 132px; flex-shrink: 0; padding-top: 13px; align-items: flex-end; })
             .children(muted(moment.time)),
         widget(InteractiveCard::new())
-            .css(css! { flex-grow: 1; flex-basis: 0; min-width: 0; padding: 10px 14px; })
+            .css(css! { flex-grow: 1; flex-basis: 0; min-width: 0; padding: theme(space-lg) theme(space-xxl); })
             .on_cx(send::<_, Activate>(Msg::Open(Kind::Event.entity(&moment.id))))
             .children(
                 column()
-                    .css(css! { width: 100%; gap: 4px; align-items: flex-start; })
+                    .css(css! { width: 100%; gap: theme(space-xs); align-items: flex-start; })
                     .children((section(moment.title), details, outcome)),
             ),
     ))

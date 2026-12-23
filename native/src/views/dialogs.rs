@@ -40,18 +40,20 @@ fn project(ui: Ui) -> impl IntoView {
             }
         })
         .body(
-            column().css(css! { gap: 12px; width: 100%; }).children((
-                field(
-                    "名称",
-                    text_input()
-                        .label(Some(Arc::from("名称")))
-                        .placeholder(Arc::from("例如：北境纪事"))
-                        .model(form.name())
-                        .width(Some(LengthSpec::Fill))
-                        .on_cx(send::<_, TextSubmitted>(Msg::SaveProject)),
-                ),
-                area_field("简介", "这个世界讲什么", 84.0, form.description()),
-            )),
+            column()
+                .css(css! { gap: theme(space-xl); width: 100%; })
+                .children((
+                    field(
+                        "名称",
+                        text_input()
+                            .label(Some(Arc::from("名称")))
+                            .placeholder(Arc::from("例如：北境纪事"))
+                            .model(form.name())
+                            .width(Some(LengthSpec::Fill))
+                            .on_cx(send::<_, TextSubmitted>(Msg::SaveProject)),
+                    ),
+                    area_field("简介", "这个世界讲什么", 84.0, form.description()),
+                )),
         )
         .footer(buttons().children((
             action("取消", Msg::CloseProjectDialog),
@@ -70,7 +72,7 @@ fn project(ui: Ui) -> impl IntoView {
 }
 
 fn buttons() -> El<Stack> {
-    row().css(css! { gap: 8px; width: 100%; justify-content: flex-end; })
+    row().css(css! { gap: theme(space-md); width: 100%; justify-content: flex-end; })
 }
 
 fn leaving(ui: Ui) -> impl IntoView {

@@ -9,7 +9,7 @@ use nana_ui::{
     },
 };
 
-use super::{action, body, centered, muted, page_header, scroll, section, Msg};
+use super::{action, body, card, centered, muted, page_header, scroll, section, Msg};
 use crate::ui::Ui;
 
 pub fn page(ui: Ui) -> impl IntoView {
@@ -48,7 +48,7 @@ pub fn page(ui: Ui) -> impl IntoView {
             move || {
                 scroll(
                     column()
-                        .css(css! { padding: 8px 24px 24px 24px; width: 100%; max-width: 860px; })
+                        .css(css! { padding: theme(space-xxxl) theme(space-page) theme(space-page) theme(space-page); width: 100%; max-width: 860px; })
                         .children(each(
                             ui.issues,
                             |issue| {
@@ -60,7 +60,7 @@ pub fn page(ui: Ui) -> impl IntoView {
                                 (issue.key.clone(), issue.title.clone(), issue.detail.clone(), targets)
                             },
                             issue_row,
-                        )),
+                        ).gap(8)),
                 )
             },
         ),
@@ -83,21 +83,16 @@ fn issue_row(issue: AuditIssue) -> impl IntoView {
         .into_iter()
         .map(|target| action(format!("打开 {}", target.title), Msg::Open(target.entity)))
         .collect();
-    column()
-        .css(css! {
-            gap: 6px; width: 100%; padding: 14px 0;
-            border-bottom: 1px solid var(--nana-border-soft);
-        })
-        .children((
+    card(column().css(css! { gap: theme(space-sm); width: 100%; }).children((
             row()
-                .css(css! { gap: 8px; align-items: center; width: 100%; })
+                .css(css! { gap: theme(space-md); align-items: center; width: 100%; })
                 .children((status_badge(label).tone(tone), section(issue.title))),
             body(issue.detail),
             column()
-                .css(css! { gap: 2px; width: 100%; })
+                .css(css! { gap: theme(space-xxs); width: 100%; })
                 .children(suggestions),
             row()
-                .css(css! { gap: 8px; flex-wrap: wrap; width: 100%; padding-top: 4px; })
+                .css(css! { gap: theme(space-md); flex-wrap: wrap; width: 100%; padding-top: theme(space-xs); })
                 .children(targets),
-        ))
+        )))
 }

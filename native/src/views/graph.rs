@@ -5,20 +5,20 @@ use nana_ui::{
     css,
     runtime::{
         view::{
-            callout, chip, column, computed, dynamic, each, empty_state, row, signal, switch, when,
-            widget, ChipElExt, IntoView,
+            callout, chip, column, computed, dynamic, each, empty_state, list_item, row, signal,
+            switch, when, widget, ChipElExt, IntoView,
         },
-        Activate, GraphCanvas, GraphCanvasEvent, Icons, LengthSpec, SemanticColorRole, SizeChanged,
-        StatusTone,
+        Activate, Divider, GraphCanvas, GraphCanvasEvent, Icons, LengthSpec, SemanticColorRole,
+        SizeChanged, StatusTone,
     },
     GraphEdge, GraphEdgeMarker, GraphEdgeRouting, GraphEndpoint, GraphModel, GraphNode, GraphPoint,
     GraphPort, GraphPortKind, GraphPortSide, GraphSelection, GraphSize, GraphViewport,
 };
 
-use super::{action, centered, heading, muted, page_header, quiet, Msg};
+use super::{action, centered, heading, muted, page_header, Msg};
 use crate::{
     graph_layout::layout,
-    ui::{entity_key, objects, parse_entity, title_of, Kind, Ui},
+    ui::{entity_key, objects, parse_entity, send, title_of, Kind, Ui},
 };
 
 /// 再多就无法辨认，超出时提示用户缩小范围。
@@ -79,9 +79,9 @@ pub fn page(ui: Ui) -> impl IntoView {
         page_header(
             "图谱",
             row()
-                .css(css! { gap: 8px; align-items: center; })
+                .css(css! { gap: theme(space-md); align-items: center; })
                 .children((
-                    row().css(css! { gap: 4px; }).children(kinds),
+                    row().css(css! { gap: theme(space-xs); }).children(kinds),
                     switch("只看邻域")
                         .width(Some(LengthSpec::Px(116.0)))
                         .model(ui.graph_nearby)
@@ -96,7 +96,7 @@ pub fn page(ui: Ui) -> impl IntoView {
             move || scene.with(|scene| scene.hidden > 0),
             move || {
                 row()
-                    .css(css! { padding: 8px 16px; width: 100%; })
+                    .css(css! { padding: theme(space-md) theme(space-xxxl); width: 100%; })
                     .children(callout(Icons::About, StatusTone::Info, move || {
                         format!(
                             "还有 {} 个对象未显示。选中一个对象并打开「只看邻域」，或减少类型。",
@@ -195,16 +195,16 @@ fn inspector(ui: Ui) -> impl IntoView {
             move || neighbours(ui, &entity)
         });
         let kind = Kind::of(&entity).map(Kind::label).unwrap_or_default();
-        Some(
+        Some((
+            widget(Divider::vertical()),
             column()
                 .css(css! {
-                    width: 260px; height: 100%; flex-shrink: 0; gap: 10px; padding: 16px;
-                    border-left: 1px solid var(--nana-border-soft);
+                    width: 260px; height: 100%; flex-shrink: 0; gap: theme(space-lg); padding: theme(space-xxxl);
                 })
                 .children((
                     muted(kind),
                     heading(title),
-                    row().css(css! { gap: 8px; }).children((
+                    row().css(css! { gap: theme(space-md); }).children((
                         action("打开", Msg::Open(entity.clone())),
                         action("问助手", Msg::AskAbout(entity)),
                     )),
@@ -212,13 +212,14 @@ fn inspector(ui: Ui) -> impl IntoView {
                         links,
                         |link| link.clone(),
                         |(label, other, title)| {
-                            row()
-                                .css(css! { align-items: center; gap: 6px; width: 100%; min-height: 32px; })
-                                .children((muted(label), quiet(title, Msg::ShowInGraph(other))))
+                            list_item(title)
+                                .detail(label)
+                                .on_cx(send::<_, Activate>(Msg::ShowInGraph(other)))
                         },
-                    )),
+                    )
+                    .gap(2)),
                 )),
-        )
+        ))
     })
 }
 

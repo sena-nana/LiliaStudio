@@ -16,20 +16,22 @@ use nana_ui::{
     css,
     runtime::{
         view::{
-            button, column, computed, dynamic, empty_state, entity_ref, row, select, text_area,
-            text_input, widget, AnyView, Computed, DesktopShellElExt, El, EntityRef, IntoProp,
-            IntoView, Signal, Writable,
+            button, capsule_bar, column, computed, divider, dynamic, empty_state, entity_ref,
+            heading_row, heading_tools, row, select, text_area, text_input, widget, AnyView,
+            CapsuleItem, Computed, DesktopShellElExt, El, EntityRef, IntoProp, IntoView, Signal,
+            Writable,
         },
-        Activate, Button, CommandPalette, CommandPaletteEvent, CommandPaletteItem, DesktopShell,
-        FormField, IconButton, Icons, LengthSpec, NodeStyle, OverlayHost, ScrollAxes, ScrollView,
-        SearchDropdown, SearchDropdownOption, Select, SelectOption, SemanticColorRole, Stack, Text,
-        WorkspaceModel,
+        Activate, Button, Card, CommandPalette, CommandPaletteEvent, CommandPaletteItem,
+        DesktopShell, Divider, FormField, Icon, IconButton, Icons, LengthSpec, NodeStyle,
+        OverlayHost, ScrollAxes, ScrollView, SearchDropdown, SearchDropdownOption, Select,
+        SelectOption, SemanticColorRole, Stack, Text, WorkspaceModel,
     },
-    theme::TypeRole,
+    theme::{RadiusTier, TypeRole},
     ButtonKind, RegionId, RegionRole, RegionState, WorkspaceLayout,
 };
 
 use crate::{
+    app::Context,
     message::Msg,
     ui::{entity_key, objects, send, Area, Kind, Ui},
 };
@@ -51,7 +53,7 @@ impl Refs {
     }
 }
 
-pub fn shell(ui: Ui, refs: Refs) -> impl IntoView {
+pub fn shell(ui: Ui, refs: Refs, context: Context) -> impl IntoView {
     let layout = WorkspaceLayout::new([
         RegionState::new(RegionId::Resources, RegionRole::Resources)
             .size(220.0)
@@ -72,7 +74,7 @@ pub fn shell(ui: Ui, refs: Refs) -> impl IntoView {
                     .on_cx(send::<_, Activate>(Msg::ToggleSidebar)),
             )
             .navigation(sidebar::sidebar(ui))
-            .primary(page(ui));
+            .primary(page(ui, context));
     // 提示层在对话框之上，对话框打开时仍能看到保存失败等提示。
     widget(Stack::fill_column(0.0)).children((
         shell,
@@ -83,7 +85,7 @@ pub fn shell(ui: Ui, refs: Refs) -> impl IntoView {
     ))
 }
 
-fn page(ui: Ui) -> impl IntoView {
+fn page(ui: Ui, context: Context) -> impl IntoView {
     #[derive(Clone, PartialEq)]
     enum Page {
         Fatal(String),
@@ -107,7 +109,7 @@ fn page(ui: Ui) -> impl IntoView {
                 .message(Some(Arc::from(error.as_str())))
                 .icon(Icons::AlertTriangle),
         ),
-        Page::Settings => settings::page(ui).into_any(),
+        Page::Settings => settings::page(ui, context.clone()).into_any(),
         Page::Empty => welcome(),
         Page::Main(Area::Graph) => graph::page(ui).into_any(),
         Page::Main(Area::Timeline) => timeline::page(ui).into_any(),
@@ -182,18 +184,62 @@ fn body(value: impl IntoProp<String>) -> El<Text> {
 
 /// 页面顶栏：左侧标题，右侧操作。
 fn page_header(title: impl IntoProp<String>, tools: impl IntoView) -> impl IntoView {
-    row()
-        .css(css! {
-            align-items: center; justify-content: space-between; gap: 12px;
-            padding: 0 16px; height: 48px; flex-shrink: 0; width: 100%;
-            border-bottom: 1px solid var(--nana-border-soft);
-        })
+    column()
+        .css(css! { width: 100%; flex-shrink: 0; })
         .children((
-            column()
-                .css(css! { flex-grow: 1; flex-basis: 0; min-width: 0; })
-                .children(heading(title)),
-            tools,
+            heading_row(
+                heading(title),
+                heading_tools(tools)
+                    .inline()
+                    .css(css! { gap: theme(space-md); }),
+            )
+            .css(css! { padding: 0 theme(space-xxxl); height: 48px; width: 100%; }),
+            divider(),
         ))
+}
+
+fn tab<K>(key: K, icon: Icon, label: &'static str) -> CapsuleItem<K> {
+    CapsuleItem::new(key, icon, label)
+}
+
+/// 切换同一页面内的视图；表单里的取值用分段控件。
+fn switcher<K: Copy + PartialEq + Send + 'static>(
+    label: &'static str,
+    tabs: impl IntoIterator<Item = CapsuleItem<K>>,
+    current: Signal<K>,
+    mut select: impl FnMut(K) + Send + 'static,
+) -> impl IntoView {
+    capsule_bar(tabs, move || Some(current.get()))
+        .label(label)
+        .expand_active_label(false)
+        .on_select(move |key| {
+            if let Some(key) = key {
+                select(key);
+            }
+        })
+}
+
+/// 主区内的左右分栏：左侧固定宽度，右侧占满。
+fn split(side: impl IntoView, main: impl IntoView) -> impl IntoView {
+    row()
+        .css(css! { width: 100%; height: 100%; flex-grow: 1; min-height: 0; })
+        .children((
+            side,
+            widget(Divider::vertical()),
+            column()
+                .css(css! { flex-grow: 1; flex-basis: 0; min-width: 0; height: 100%; })
+                .children(main),
+        ))
+}
+
+fn card(content: impl IntoView) -> El<Card, impl IntoView> {
+    widget(
+        Card::new()
+            .border(SemanticColorRole::BorderSoft)
+            .radius(RadiusTier::Lg),
+    )
+    .css(css! { width: 100%; })
+    .children(content)
 }
 
 fn scroll(content: impl IntoView) -> impl IntoView {
@@ -214,7 +260,7 @@ fn centered(content: impl IntoView) -> AnyView {
     column()
         .css(css! {
             align-items: center; justify-content: center;
-            width: 100%; height: 100%; flex-grow: 1; padding: 24px;
+            width: 100%; height: 100%; flex-grow: 1; padding: theme(space-page);
         })
         .children(column().css(css! { max-width: 480px; }).children(content))
         .into_any()
@@ -259,14 +305,15 @@ fn area_field(
             .placeholder(Arc::from(placeholder))
             .model(value)
             .width(Some(LengthSpec::Fill))
-            .height(Some(LengthSpec::Px(height))),
+            .height(Some(LengthSpec::Px(height)))
+            .css(css! { border-radius: theme(radius-lg); }),
     )
 }
 
 fn pair(left: impl IntoView, right: impl IntoView) -> impl IntoView {
     let half = || column().css(css! { flex-grow: 1; flex-basis: 0; min-width: 0; });
     row()
-        .css(css! { gap: 12px; width: 100%; align-items: flex-start; })
+        .css(css! { gap: theme(space-xl); width: 100%; align-items: flex-start; })
         .children((half().children(left), half().children(right)))
 }
 

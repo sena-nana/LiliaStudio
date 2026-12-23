@@ -8,5 +8,6 @@ pub mod palette;
 pub mod rich_convert;
 pub mod runner;
 pub mod secrets;
+mod theme;
 pub mod ui;
 mod views;

@@ -24,7 +24,6 @@ use ameya_core::{
     studio::{Preferences, Studio, ThemePreference},
 };
 use nana_ui::{
-    builtin_theme_arc,
     notices::{Notice, NoticeCenter, NoticeHost, NoticePlacement, NoticeSource},
     platform::{host::WindowCommand, SystemAppearance, WindowEvent, WindowId},
     runtime::{
@@ -55,7 +54,7 @@ use crate::{
     views,
 };
 
-type Context = RuntimeProgramContext<Msg>;
+pub(crate) type Context = RuntimeProgramContext<Msg>;
 
 const JOB_POLL: Duration = Duration::from_millis(800);
 const DIALOG_EXPORT: u64 = 1;
@@ -1243,10 +1242,11 @@ impl<S: StudioSource> ApplicationState for AmeyaApp<S> {
         let document = window.document.document();
         let cx = window.document.context_mut();
         let ui = self.ui;
+        let dispatch = context.clone();
         let (_, (shell, overlay, status)) = cx.mount_view_root(document, move || {
             let refs = views::Refs::new();
             with_refs(
-                views::shell(ui, refs),
+                views::shell(ui, refs, dispatch),
                 (refs.shell, refs.overlay, refs.status),
             )
         })?;
@@ -1361,7 +1361,7 @@ impl<S: StudioSource> ApplicationState for AmeyaApp<S> {
     }
 
     fn theme(&self) -> Arc<CompiledTheme> {
-        builtin_theme_arc(self.appearance())
+        crate::theme::theme(self.appearance())
     }
 
     fn next_wakeup(&self) -> Option<Instant> {

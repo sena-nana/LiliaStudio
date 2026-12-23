@@ -25,7 +25,11 @@ fn library(theme: ThemePreference, tag: &str) {
     bench.click("成长");
     shot(&mut bench, tag, "growth");
     bench.click("词条");
+    bench.click("月光金属");
+    bench.click("关系");
+    shot(&mut bench, tag, "suggestions");
     bench.click("北方城墙");
+    bench.click("档案");
     bench.fill("标题", "北方长城");
     shot(&mut bench, tag, "entry");
     bench.click("事件");
