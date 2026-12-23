@@ -1,6 +1,6 @@
 # Ameya
 
-Ameya 是本地优先的世界观与角色逻辑工作台，用 Rust 和 [NanaUI](https://github.com/sena-nana/NanaUI) 编写，主要面向 Windows。
+Ameya 是长篇作者的设定管家：写的时候查得到，改的时候知道影响谁，写错了有人提醒。数据保存在本地，用 Rust 和 [NanaUI](https://github.com/sena-nana/NanaUI) 编写，主要面向 Windows。
 
 ## 功能
 
@@ -24,4 +24,4 @@ cargo run -p ameya-nana
 cargo test --workspace
 ```
 
-目录结构、系统依赖和测试方式见[开发指南](docs/guide/development.md)，整体结构、取舍和待办见[架构说明](docs/architecture.md)。
+目录结构、系统依赖和测试方式见[开发指南](docs/guide/development.md)，整体结构和取舍见[架构说明](docs/architecture.md)，目标用户和路线见[产品定位](docs/product.md)。
