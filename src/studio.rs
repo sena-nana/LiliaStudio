@@ -30,6 +30,7 @@ use crate::{
             CharacterTraitDeltaRecord, CharacterTraitDeltaRecordDraft,
             CharacterTraitDeltaRepository,
         },
+        check_waiver::{CheckWaiver, CheckWaiverRepository},
         entry::{Entry, EntryDraft, EntryRepository},
         event::{Event, EventDraft, EventParticipantDraft, EventRepository},
         object_ref::{FieldLink, ObjectRef},
@@ -51,7 +52,7 @@ use crate::{
         },
         import_export::{export_project, import_project, ProjectArchive},
         jobs::{self, AiJob, AiJobDraft, AiJobLog, JobInput},
-        library::{load_project_snapshot, LibraryProjectSnapshot},
+        library::{list_deleted, load_project_snapshot, DeletedObject, LibraryProjectSnapshot},
         prompts::{
             copy_prompt_template, delete_prompt_template, list_prompt_templates,
             reset_builtin_prompt_templates, save_prompt_template, PromptTemplate,
@@ -91,13 +92,6 @@ pub enum ThemePreference {
     System,
     Light,
     Dark,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeletedObject {
-    pub entity: EntityRef,
-    pub title: String,
-    pub deleted_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -309,6 +303,18 @@ impl Studio {
         self.write(|connection| restore_object(connection, entity))
     }
 
+    /// 有意保留一个检查问题；涉及的内容之后有修改时自动失效。
+    pub fn keep_issue(&self, project_id: &str, mut waiver: CheckWaiver) -> Result<(), String> {
+        waiver.reason = required(&waiver.reason, "请写下保留的原因")?;
+        self.write(|connection| CheckWaiverRepository::new(connection).save(project_id, &waiver))
+    }
+
+    pub fn unkeep_issue(&self, project_id: &str, issue_key: &str) -> Result<(), String> {
+        self.write(|connection| {
+            CheckWaiverRepository::new(connection).remove(project_id, issue_key)
+        })
+    }
+
     /// 要么全部改完，要么都不改。
     pub fn change_objects(
         &self,
@@ -320,7 +326,7 @@ impl Studio {
             BatchChange::SetEntryType(entry_type) => {
                 BatchChange::SetEntryType(required(&entry_type, "请填写类型")?)
             }
-            BatchChange::Delete => BatchChange::Delete,
+            other => other,
         };
         self.write(|connection| change_objects(connection, entities, &change))
     }
@@ -330,35 +336,7 @@ impl Studio {
     }
 
     pub fn deleted_objects(&self, project_id: &str) -> Result<Vec<DeletedObject>, String> {
-        self.read(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT 'entry', id, title, deleted_at FROM entries
-                 WHERE project_id = ?1 AND deleted_at IS NOT NULL
-                 UNION ALL
-                 SELECT 'character', id, name, deleted_at FROM characters
-                 WHERE project_id = ?1 AND deleted_at IS NOT NULL
-                 UNION ALL
-                 SELECT 'event', id, title, deleted_at FROM events
-                 WHERE project_id = ?1 AND deleted_at IS NOT NULL
-                 UNION ALL
-                 SELECT 'axiom', id, subject, deleted_at FROM axioms
-                 WHERE project_id = ?1 AND deleted_at IS NOT NULL
-                 ORDER BY 4 DESC",
-            )?;
-            let objects = statement
-                .query_map([project_id], |row| {
-                    Ok(DeletedObject {
-                        entity: EntityRef {
-                            entity_type: row.get(0)?,
-                            entity_id: row.get(1)?,
-                        },
-                        title: row.get(2)?,
-                        deleted_at: row.get(3)?,
-                    })
-                })?
-                .collect();
-            objects
-        })
+        self.read(|connection| list_deleted(connection, project_id))
     }
 
     pub fn relation_suggestions(

@@ -1,28 +1,33 @@
-//! 检查：按严重程度分组列出问题，每条都能直接打开相关对象。
+//! 检查：一次展开一个问题，在这一页就能处理。建议和有意保留的收在底部。
 
 use std::sync::Arc;
 
-use ameya_core::services::audit::{AuditIssue, AuditSeverity};
+use ameya_core::services::{
+    audit::{AuditIssue, AuditSeverity, AuditTarget, Remedy},
+    batch::BatchChange,
+};
 use nana_ui::{
     css, icons_tabler as tabler,
     runtime::{
         view::{
-            action_menu_item, column, computed, dynamic, each, empty_state, row, settings_row,
-            when, widget, IntoView, SettingsRowElExt,
+            action_menu_item, button, column, computed, disclosure_toggle, dynamic, each,
+            empty_state, node_ref, on_mount, row, settings_row, text_input, when, widget, AnyView,
+            IntoView, SettingsRowElExt, Signal,
         },
-        ActionMenu, Activate, PopoverAlignment,
+        ActionMenu, Activate, LengthSpec, ListItem, SemanticColorRole, Text, TextSubmitted,
     },
+    theme::TypeRole,
     ButtonKind,
 };
 
-use super::{centered, group, page_column, page_title, row_action, Msg};
+use super::{
+    action, body, centered, group_block, reading_column, reading_style, reading_title, row_action,
+    strong, typed, Msg,
+};
 use crate::ui::{send, Ui};
 
-const LEVELS: [(AuditSeverity, &str); 3] = [
-    (AuditSeverity::Conflict, "冲突"),
-    (AuditSeverity::Warning, "提醒"),
-    (AuditSeverity::Hint, "建议"),
-];
+/// 按钮上的说法最多写几个字，全文在标题里。
+const CLAIM_CHARS: usize = 12;
 
 pub fn page(ui: Ui) -> impl IntoView {
     let empty = move || ui.issues.with(Vec::is_empty);
@@ -36,121 +41,320 @@ pub fn page(ui: Ui) -> impl IntoView {
                     .icon(tabler::SHIELD_CHECK),
             )
         }),
-        when(
-            move || !empty(),
-            move || {
-                page_column((
-                    page_title("检查", ()),
-                    LEVELS
-                        .map(|(severity, name)| level(ui, severity, name))
-                        .into_iter()
-                        .collect::<Vec<_>>(),
-                ))
-            },
-        )
-        .grow(),
+        when(move || !empty(), move || content(ui)).grow(),
     ))
 }
 
-fn level(ui: Ui, severity: AuditSeverity, name: &'static str) -> impl IntoView {
-    let issues = computed(move || {
-        ui.issues.with(|issues| {
-            issues
-                .iter()
-                .filter(|issue| issue.severity == severity)
-                .cloned()
-                .collect::<Vec<AuditIssue>>()
+fn content(ui: Ui) -> impl IntoView {
+    let pick = move |wanted: fn(&AuditIssue) -> bool| {
+        computed(move || {
+            ui.issues.with(|issues| {
+                issues
+                    .iter()
+                    .filter(|issue| wanted(issue))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
         })
-    });
+    };
+    let problems = pick(AuditIssue::actionable);
+    let hints = pick(|issue| issue.severity == AuditSeverity::Hint);
+    let kept = pick(|issue| issue.kept.is_some());
     let links = computed(move || {
-        issues.with(|issues| {
+        hints.with(|issues| {
             issues
                 .iter()
-                .filter_map(|issue| issue.link.clone())
+                .filter_map(|issue| match &issue.remedy {
+                    Remedy::Link(link) => Some(link.clone()),
+                    _ => None,
+                })
                 .collect::<Vec<_>>()
         })
     });
-    when(
-        move || issues.with(|issues| !issues.is_empty()),
-        move || {
-            group(
-                move || format!("{name} {}", issues.with(Vec::len)),
-                dynamic(links, |links| {
-                    (links.len() > 1).then(|| {
-                        row_action(
-                            format!("全部改为引用 {}", links.len()),
-                            Msg::LinkFields(links.clone()),
-                        )
-                    })
-                }),
-                each(
-                    issues,
-                    |issue| {
-                        let targets: Vec<_> = issue
-                            .targets
-                            .iter()
-                            .map(|target| (target.entity.clone(), target.title.clone()))
-                            .collect();
-                        (
-                            issue.key.clone(),
-                            issue.title.clone(),
-                            issue.detail.clone(),
-                            targets,
-                        )
-                    },
-                    issue,
-                ),
-            )
-        },
+    reading_column((
+        reading_title("检查", ()),
+        when(
+            move || problems.with(Vec::is_empty),
+            || {
+                column()
+                    .css(css! { padding: 0 theme(space-xxxl); })
+                    .children(body("没有要处理的问题。"))
+            },
+        ),
+        each(problems, identity, move |issue| problem(ui, issue)),
+        when(
+            move || hints.with(|issues| !issues.is_empty()),
+            move || {
+                folded(
+                    "建议",
+                    ui.hints_open,
+                    dynamic(links, |links| {
+                        (links.len() > 1).then(|| {
+                            row_action(
+                                format!("全部改为引用 {}", links.len()),
+                                Msg::LinkFields(links.clone()),
+                            )
+                        })
+                    }),
+                    move || each(hints, identity, hint),
+                )
+            },
+        ),
+        when(
+            move || kept.with(|issues| !issues.is_empty()),
+            move || {
+                folded("有意保留", ui.kept_open, (), move || {
+                    each(kept, identity, kept_issue)
+                })
+            },
+        ),
+    ))
+}
+
+/// 内容变了就换一行，避免留着旧的说明。
+fn identity(issue: &AuditIssue) -> (String, String, String, Vec<String>) {
+    (
+        issue.key.clone(),
+        issue.title.clone(),
+        issue
+            .kept
+            .iter()
+            .chain([&issue.detail])
+            .cloned()
+            .collect::<String>(),
+        issue
+            .targets
+            .iter()
+            .map(|target| target.title.clone())
+            .collect(),
     )
 }
 
-fn issue(issue: AuditIssue) -> impl IntoView {
-    let hint = std::iter::once(issue.detail)
-        .chain(issue.suggestions)
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            if line.ends_with('。') {
-                line
-            } else {
-                line + "。"
-            }
+// ---- 要处理的问题 ----
+
+fn problem(ui: Ui, issue: AuditIssue) -> impl IntoView {
+    let (level, color) = match issue.severity {
+        AuditSeverity::Conflict => ("冲突", SemanticColorRole::Danger),
+        _ => ("提醒", SemanticColorRole::Warning),
+    };
+    let key = issue.key.clone();
+    let open = computed({
+        let key = key.clone();
+        move || ui.issue_open.with(|open| open.as_ref() == Some(&key))
+    });
+    column().css(css! { width: 100%; }).children((
+        widget(
+            ListItem::new("")
+                .accessible_name(issue.title.clone())
+                .auto_height(true),
+        )
+        .css(css! { padding: theme(space-xl) theme(space-xxxl); border-radius: theme(radius-md); })
+        .on(move |_: &Activate| {
+            ui.keeping.set(false);
+            ui.issue_open
+                .update(|open| *open = (open.as_ref() != Some(&key)).then(|| key.clone()));
         })
-        .collect::<String>();
-    let mut targets = issue.targets;
-    let open = match targets.len() {
-        0 => ().into_any(),
-        1 => {
-            let target = targets.remove(0);
-            row_action(format!("打开 {}", target.title), Msg::Open(target.entity)).into_any()
-        }
-        _ => widget(
-            ActionMenu::new()
-                .picker_trigger(None, "打开")
-                .trigger_kind(ButtonKind::Subtle)
-                .alignment(PopoverAlignment::End),
-        )
         .children(
-            targets
-                .into_iter()
-                .map(|target| {
-                    action_menu_item(Arc::<str>::from(target.title))
-                        .on_cx(send::<_, Activate>(Msg::Open(target.entity)))
+            row()
+                .css(css! { width: 100%; gap: theme(space-xl); align-items: flex-start; })
+                .children((
+                    column()
+                        .css(css! { flex-grow: 1; min-width: 0; })
+                        .children(strong(issue.title.clone())),
+                    typed(level, TypeRole::Body, color),
+                )),
+        ),
+        dynamic(open, move |open| {
+            open.then(|| {
+                column()
+                    .css(css! { width: 100%; gap: theme(space-xl); padding: 0 theme(space-xxxl) theme(space-xxxl) theme(space-xxxl); })
+                    .children((
+                        widget(Text::new(issue.detail.clone()).style(reading_style())),
+                        solve(ui, &issue),
+                    ))
+            })
+        }),
+    ))
+}
+
+fn solve(ui: Ui, issue: &AuditIssue) -> impl IntoView {
+    let issue = issue.clone();
+    dynamic(ui.keeping, move |keeping| {
+        if *keeping {
+            keep_form(ui, issue.key.clone()).into_any()
+        } else {
+            remedies(ui, &issue).into_any()
+        }
+    })
+}
+
+fn remedies(ui: Ui, issue: &AuditIssue) -> impl IntoView {
+    let mut buttons: Vec<AnyView> = match &issue.remedy {
+        Remedy::Trust(verdicts) => verdicts
+            .iter()
+            .map(|verdict| {
+                action(
+                    format!("以{}为准", shortened(&verdict.claim)),
+                    Msg::Resolve(verdict.doubted.clone(), BatchChange::Doubt),
+                )
+                .into_any()
+            })
+            .collect(),
+        Remedy::Deleted { entity, title } => vec![
+            action(
+                format!("恢复「{}」", shortened(title)),
+                Msg::RestoreObject(entity.clone()),
+            )
+            .into_any(),
+            action(
+                "去掉引用",
+                Msg::Resolve(entity.clone(), BatchChange::Detach),
+            )
+            .into_any(),
+        ],
+        Remedy::Edit | Remedy::Link(_) => Vec::new(),
+    };
+    if issue.fingerprint.is_some() {
+        buttons.push(
+            button("都保留")
+                .kind(ButtonKind::Subtle)
+                .on(move |_: &Activate| {
+                    ui.keep_reason.set(String::new());
+                    ui.keeping.set(true);
                 })
-                .collect::<Vec<_>>(),
-        )
-        .into_any(),
+                .into_any(),
+        );
+    }
+    buttons.push(open_target(&issue.targets, ButtonKind::Ghost));
+    row()
+        .css(css! { width: 100%; gap: theme(space-sm); flex-wrap: wrap; align-items: center; })
+        .children(buttons)
+}
+
+fn keep_form(ui: Ui, key: String) -> impl IntoView {
+    let input = node_ref();
+    on_mount(move |cx| {
+        let Some(id) = input.get_untracked() else {
+            return;
+        };
+        if let Some(document) = cx.world().document_of(id) {
+            let _ = cx.focus_node(document, id);
+        }
+    });
+    let submit = move || Msg::KeepIssue {
+        key: key.clone(),
+        reason: ui.keep_reason.get_untracked(),
+    };
+    let confirm = submit.clone();
+    row()
+        .css(css! { width: 100%; gap: theme(space-sm); align-items: center; })
+        .children((
+            column().css(css! { flex-grow: 1; min-width: 0; }).children(
+                text_input()
+                    .label(Some(Arc::from("保留的原因")))
+                    .placeholder(Arc::from("为什么都保留，例如：账册是伪造的"))
+                    .model(ui.keep_reason)
+                    .width(Some(LengthSpec::Fill))
+                    .node_ref(input)
+                    .on_cx(move |_, _: &TextSubmitted, cx| {
+                        cx.dispatch_program_all(submit());
+                    }),
+            ),
+            button("保留")
+                .kind(ButtonKind::Primary)
+                .disabled(move || ui.keep_reason.with(|reason| reason.trim().is_empty()))
+                .on_cx(move |_, _: &Activate, cx| cx.dispatch_program_all(confirm())),
+            button("取消")
+                .kind(ButtonKind::Ghost)
+                .on(move |_: &Activate| ui.keeping.set(false)),
+        ))
+}
+
+fn shortened(text: &str) -> String {
+    if text.chars().count() <= CLAIM_CHARS {
+        return text.into();
+    }
+    text.chars().take(CLAIM_CHARS).chain(['…']).collect()
+}
+
+// ---- 建议和有意保留 ----
+
+fn folded<V: IntoView>(
+    name: &'static str,
+    open: Signal<bool>,
+    tools: impl IntoView,
+    rows: impl Fn() -> V + Send + 'static,
+) -> impl IntoView {
+    column()
+        .css(css! { width: 100%; gap: theme(space-sm); padding: theme(space-page) theme(space-xxxl) 0 theme(space-xxxl); })
+        .children((
+            disclosure_toggle(name, open)
+                .trailing(tools)
+                .on_toggle(move |next| open.set(next)),
+            when(move || open.get(), move || group_block(rows())),
+        ))
+}
+
+fn hint(issue: AuditIssue) -> impl IntoView {
+    let link = match issue.remedy {
+        Remedy::Link(link) => Some(row_action("改为引用", Msg::LinkFields(vec![link]))),
+        _ => None,
     };
     settings_row(Arc::<str>::from(issue.title))
-        .hint((!hint.is_empty()).then(|| Arc::from(hint)))
+        .hint(Some(Arc::from(issue.detail + "。")))
+        .control(
+            row()
+                .css(css! { gap: theme(space-xs); align-items: center; })
+                .children((link, open_target(&issue.targets, ButtonKind::Subtle))),
+        )
+}
+
+fn kept_issue(issue: AuditIssue) -> impl IntoView {
+    settings_row(Arc::<str>::from(issue.title))
+        .hint(issue.kept.map(Arc::from))
         .control(
             row()
                 .css(css! { gap: theme(space-xs); align-items: center; })
                 .children((
-                    issue
-                        .link
-                        .map(|link| row_action("改为引用", Msg::LinkFields(vec![link]))),
-                    open,
+                    row_action("重新提醒", Msg::UnkeepIssue(issue.key)),
+                    open_target(&issue.targets, ButtonKind::Subtle),
                 )),
         )
+}
+
+/// 只有一个对象时直接打开，否则从菜单里选。
+fn open_target(targets: &[AuditTarget], kind: ButtonKind) -> AnyView {
+    match targets {
+        [] => ().into_any(),
+        [target] => row_action(
+            format!("打开 {}", shortened(&target.title)),
+            Msg::Open(target.entity.clone()),
+        )
+        .kind(kind)
+        .into_any(),
+        targets => {
+            let repeated =
+                |title: &str| targets.iter().filter(|other| other.title == title).count() > 1;
+            let items: Vec<_> = targets
+                .iter()
+                .enumerate()
+                .map(|(index, target)| {
+                    let title = if repeated(&target.title) {
+                        format!("{}（第 {} 个）", target.title, index + 1)
+                    } else {
+                        target.title.clone()
+                    };
+                    action_menu_item(Arc::<str>::from(title))
+                        .on_cx(send::<_, Activate>(Msg::Open(target.entity.clone())))
+                })
+                .collect();
+            widget(
+                ActionMenu::new()
+                    .picker_trigger(None, "打开")
+                    .trigger_kind(kind),
+            )
+            .children(items)
+            .into_any()
+        }
+    }
 }

@@ -1,19 +1,20 @@
 //! 项目一致性检查。只读取快照，因此界面可以在每次数据变化后直接重算。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::{
     domain::{
+        axiom::{is_rumor, Axiom},
         entry_rich_text::entry_rich_text_to_plain_text,
         object_ref::{LinkField, ObjectRef, MENTION_FIELD},
         relation::EntityRef,
     },
-    logic::{
-        conflict::{detect_conflicts, Fact},
-        repair::suggest_repairs,
-    },
+    logic::conflict::{Fact, Term},
     services::library::LibraryProjectSnapshot,
 };
+
+/// 一段说明里最多列出几处。
+const LISTED_PLACES: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AuditSeverity {
@@ -24,15 +25,18 @@ pub enum AuditSeverity {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuditIssue {
-    /// 同一问题在两次检查之间保持不变，供列表选中态使用。
+    /// 同一问题在两次检查之间保持不变，也用来登记有意保留。
     pub key: String,
     pub severity: AuditSeverity,
     pub title: String,
     pub detail: String,
+    /// 可以打开的相关对象。
     pub targets: Vec<AuditTarget>,
-    pub suggestions: Vec<String>,
-    /// 确认后可以直接转换的字段引用。
-    pub link: Option<ObjectRef>,
+    pub remedy: Remedy,
+    /// 可以有意保留的问题才有；内容变了指纹就变。
+    pub fingerprint: Option<String>,
+    /// 已经有意保留时的原因。
+    pub kept: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -41,25 +45,72 @@ pub struct AuditTarget {
     pub title: String,
 }
 
+/// 不离开检查页就能做的处理。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Remedy {
+    /// 只能打开对象修改。
+    Edit,
+    /// 以其中一条规则为准，另一条改为传闻。
+    Trust([Verdict; 2]),
+    /// 恢复已删除的对象，或去掉对它的引用。
+    Deleted { entity: EntityRef, title: String },
+    /// 把字段里的文字改为引用。
+    Link(ObjectRef),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Verdict {
+    /// 为准的说法。
+    pub claim: String,
+    pub doubted: EntityRef,
+}
+
 pub fn audit_snapshot(snapshot: &LibraryProjectSnapshot) -> Vec<AuditIssue> {
     let titles = entity_titles(snapshot);
     let mut issues = Vec::new();
-    axiom_conflicts(snapshot, &titles, &mut issues);
-    dangling_links(snapshot, &titles, &mut issues);
-    dangling_mentions(snapshot, &titles, &mut issues);
+    rule_conflicts(snapshot, &mut issues);
+    deleted_objects_in_use(snapshot, &titles, &mut issues);
+    shared_names(snapshot, &mut issues);
     linkable_fields(snapshot, &titles, &mut issues);
     incomplete_objects(snapshot, &mut issues);
     isolated_objects(snapshot, &titles, &mut issues);
+    for issue in &mut issues {
+        issue.kept = snapshot
+            .waivers
+            .iter()
+            .find(|waiver| {
+                waiver.issue_key == issue.key
+                    && issue.fingerprint.as_ref() == Some(&waiver.fingerprint)
+            })
+            .map(|waiver| waiver.reason.clone());
+    }
     issues.sort_by_key(|issue| issue.severity);
     issues
 }
 
-/// 需要处理的问题数；提示类不计入。
+/// 需要处理的问题数；建议和有意保留的不计入。
 pub fn actionable_count(issues: &[AuditIssue]) -> usize {
-    issues
-        .iter()
-        .filter(|issue| issue.severity != AuditSeverity::Hint)
-        .count()
+    issues.iter().filter(|issue| issue.actionable()).count()
+}
+
+impl AuditIssue {
+    pub fn actionable(&self) -> bool {
+        self.severity != AuditSeverity::Hint && self.kept.is_none()
+    }
+}
+
+/// 涉及几个对象的问题，标识不受对象顺序影响。
+fn group_key(kind: &str, ids: impl IntoIterator<Item = String>) -> String {
+    let mut ids: Vec<_> = ids.into_iter().collect();
+    ids.sort();
+    format!("{kind}:{}", ids.join(":"))
+}
+
+/// 把标识里的对象换成另一个项目里的对应对象，有一个找不到就返回空。
+pub fn remap_key(key: &str, remap: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let (kind, ids) = key.split_once(':')?;
+    let ids = ids.split(':').map(remap).collect::<Option<Vec<_>>>()?;
+    Some(group_key(kind, ids))
 }
 
 type Titles = HashMap<(String, String), String>;
@@ -94,125 +145,304 @@ fn target(entity_type: &str, id: &str, title: &str) -> AuditTarget {
     }
 }
 
-fn axiom_conflicts(
-    snapshot: &LibraryProjectSnapshot,
-    titles: &Titles,
-    issues: &mut Vec<AuditIssue>,
-) {
-    let facts: Vec<_> = snapshot
-        .axioms
+/// 说法不同的两条规则，按标识排序，与载入顺序无关。
+fn contradictions(snapshot: &LibraryProjectSnapshot) -> Vec<[&Axiom; 2]> {
+    let links: HashMap<_, _> = snapshot
+        .references
         .iter()
-        .filter(|axiom| !axiom.subject.trim().is_empty() && !axiom.predicate.trim().is_empty())
-        .map(|axiom| Fact {
-            id: axiom.id.clone(),
-            subject: axiom.subject.clone(),
-            predicate: axiom.predicate.clone(),
-            object: axiom.object.clone(),
-            scope_time: axiom.scope_time.clone(),
-            scope_location: axiom.scope_location.clone(),
+        .filter(|reference| reference.source.entity_type == "axiom")
+        .map(|reference| {
+            (
+                (
+                    reference.source.entity_id.as_str(),
+                    reference.field.as_str(),
+                ),
+                reference.target.entity_id.as_str(),
+            )
         })
         .collect();
-    for conflict in detect_conflicts(&facts) {
-        let suggestions = suggest_repairs(&conflict);
+    let mut rules: Vec<_> = snapshot
+        .axioms
+        .iter()
+        .map(|axiom| {
+            let term = |field, text| Term {
+                text,
+                link: links.get(&(axiom.id.as_str(), field)).copied(),
+            };
+            let fact = Fact {
+                subject: term("subject", &axiom.subject),
+                predicate: &axiom.predicate,
+                object: term("object", &axiom.object),
+                scope_time: &axiom.scope_time,
+                scope_location: term("scope_location", &axiom.scope_location),
+            };
+            (axiom, fact)
+        })
+        .collect();
+    rules.sort_by(|(left, _), (right, _)| {
+        (&left.created_at, &left.id).cmp(&(&right.created_at, &right.id))
+    });
+    let mut pairs = Vec::new();
+    for (index, (left, fact)) in rules.iter().enumerate() {
+        for (right, other) in &rules[index + 1..] {
+            if fact.contradicts(other) {
+                pairs.push([*left, *right]);
+            }
+        }
+    }
+    pairs
+}
+
+/// 与某条确定的规则说法不同的传闻：传闻的标识，和那条规则的说法。
+pub fn disputed_rumors(snapshot: &LibraryProjectSnapshot) -> HashMap<String, String> {
+    let mut disputed = HashMap::new();
+    for [left, right] in contradictions(snapshot) {
+        for (rumor, rule) in [(left, right), (right, left)] {
+            if is_rumor(rumor.certainty) && !is_rumor(rule.certainty) {
+                disputed
+                    .entry(rumor.id.clone())
+                    .or_insert_with(|| statement(rule));
+            }
+        }
+    }
+    disputed
+}
+
+fn statement(rule: &Axiom) -> String {
+    [&rule.subject, &rule.predicate, &rule.object]
+        .map(|part| part.trim())
+        .join(" ")
+}
+
+fn rule_conflicts(snapshot: &LibraryProjectSnapshot, issues: &mut Vec<AuditIssue>) {
+    for pair in contradictions(snapshot) {
+        if pair.iter().any(|rule| is_rumor(rule.certainty)) {
+            continue;
+        }
+        let [left, right] = pair;
+        let written = pair.map(|rule| {
+            entry_rich_text_to_plain_text(&rule.natural_language)
+                .trim()
+                .trim_end_matches('。')
+                .to_string()
+        });
+        let detail = if written.iter().all(String::is_empty) {
+            "两条规则都标为确定，适用的范围也有重叠。".into()
+        } else {
+            let [first, second] = [0, 1].map(|index| {
+                if written[index].is_empty() {
+                    statement(pair[index])
+                } else {
+                    written[index].clone()
+                }
+            });
+            format!("一条写着“{first}”，另一条写着“{second}”。")
+        };
+        let verdict = |trusted: &Axiom, doubted: &Axiom| Verdict {
+            claim: trusted.object.trim().into(),
+            doubted: target("axiom", &doubted.id, "").entity,
+        };
         issues.push(AuditIssue {
-            key: format!("conflict:{}", conflict.fact_ids.join(":")),
+            key: group_key("conflict", pair.map(|rule| rule.id.clone())),
             severity: AuditSeverity::Conflict,
-            title: "规则互相冲突".into(),
-            detail: conflict.message,
-            targets: conflict
-                .fact_ids
-                .iter()
-                .map(|id| {
-                    let title = &titles[&("axiom".to_string(), id.clone())];
-                    let object = snapshot
-                        .axioms
-                        .iter()
-                        .find(|axiom| &axiom.id == id)
-                        .map(|axiom| format!("{title} {} {}", axiom.predicate, axiom.object));
-                    target("axiom", id, object.as_deref().unwrap_or(title))
-                })
-                .collect(),
-            suggestions,
-            link: None,
+            title: format!(
+                "{} {}：{}，还是{}？",
+                left.subject.trim(),
+                left.predicate.trim(),
+                left.object.trim(),
+                right.object.trim()
+            ),
+            detail,
+            targets: pair
+                .map(|rule| target("axiom", &rule.id, &statement(rule)))
+                .to_vec(),
+            remedy: Remedy::Trust([verdict(left, right), verdict(right, left)]),
+            fingerprint: Some(
+                [0, 1]
+                    .map(|index| {
+                        let rule = pair[index];
+                        [
+                            &statement(rule),
+                            rule.scope_time.trim(),
+                            rule.scope_location.trim(),
+                            &written[index],
+                        ]
+                        .join("\n")
+                    })
+                    .join("\n\n"),
+            ),
+            kept: None,
         });
     }
 }
 
-fn dangling_links(
-    snapshot: &LibraryProjectSnapshot,
-    titles: &Titles,
-    issues: &mut Vec<AuditIssue>,
-) {
-    let title_of = |entity_type: &str, id: &str| titles.get(&(entity_type.into(), id.into()));
-    for relation in &snapshot.relations {
-        let ends = [&relation.source, &relation.target];
-        let alive: Vec<_> = ends
-            .into_iter()
-            .filter_map(|end| {
-                title_of(&end.entity_type, &end.entity_id)
-                    .map(|title| target(&end.entity_type, &end.entity_id, title))
-            })
-            .collect();
-        // 两端都已删除时没有可打开的对象，也不会再出现在界面上。
-        if alive.len() == 1 {
-            issues.push(AuditIssue {
-                key: format!("relation:{}", relation.id),
-                severity: AuditSeverity::Warning,
-                title: "关系指向已删除的对象".into(),
-                detail: format!(
-                    "「{}」的关系「{}」另一端已不存在",
-                    alive[0].title, relation.relation_type
-                ),
-                targets: alive,
-                suggestions: vec!["在对象的关系页移除这条关系，或从回收站恢复另一端。".into()],
-                link: None,
-            });
-        }
-    }
-    for participant in &snapshot.participants {
-        let missing = title_of(&participant.entity_type, &participant.entity_id).is_none();
-        if let (true, Some(event)) = (missing, title_of("event", &participant.event_id)) {
-            issues.push(AuditIssue {
-                key: format!("participant:{}", participant.id),
-                severity: AuditSeverity::Warning,
-                title: "事件参与者已删除".into(),
-                detail: format!("「{event}」仍引用一个不存在的参与者"),
-                targets: vec![target("event", &participant.event_id, event)],
-                suggestions: vec!["编辑事件移除该参与者，或从回收站恢复。".into()],
-                link: None,
-            });
-        }
-    }
-}
-
-fn dangling_mentions(
+/// 每个已删除但仍被用到的对象算一个问题。
+fn deleted_objects_in_use(
     snapshot: &LibraryProjectSnapshot,
     titles: &Titles,
     issues: &mut Vec<AuditIssue>,
 ) {
     let title_of =
         |entity: &EntityRef| titles.get(&(entity.entity_type.clone(), entity.entity_id.clone()));
+    let mut uses: BTreeMap<(&str, &str), Vec<(AuditTarget, String)>> = BTreeMap::new();
+    let mut add = |missing: &EntityRef, user: &EntityRef, place: &dyn Fn(&str) -> String| {
+        if let (None, Some(title)) = (title_of(missing), title_of(user)) {
+            let deleted = snapshot
+                .deleted
+                .iter()
+                .find(|object| object.entity == *missing);
+            // 不在回收站里的对象既不能恢复，也说不出名称。
+            if let Some(deleted) = deleted {
+                uses.entry((&deleted.entity.entity_type, &deleted.entity.entity_id))
+                    .or_default()
+                    .push((
+                        target(&user.entity_type, &user.entity_id, title),
+                        place(title),
+                    ));
+            }
+        }
+    };
     for reference in &snapshot.references {
-        if let (Some(source), None) = (title_of(&reference.source), title_of(&reference.target)) {
-            let EntityRef {
-                entity_type,
-                entity_id,
-            } = &reference.source;
-            let place = LinkField::find(entity_type, &reference.field)
-                .map_or("正文", |field| field.label);
-            issues.push(AuditIssue {
-                key: format!(
-                    "{}:{entity_id}:{}",
-                    reference.field, reference.target.entity_id
-                ),
-                severity: AuditSeverity::Warning,
-                title: format!("{place}引用了已删除的对象"),
-                detail: format!("「{source}」的{place}仍在引用它"),
-                targets: vec![target(entity_type, entity_id, source)],
-                suggestions: vec![format!("修改{place}移除引用，或从回收站恢复对象。")],
-                link: None,
+        let label = LinkField::find(&reference.source.entity_type, &reference.field)
+            .map_or("正文", |field| field.label);
+        add(&reference.target, &reference.source, &|title| {
+            format!("「{title}」的{label}")
+        });
+    }
+    for participant in &snapshot.participants {
+        let missing = target(&participant.entity_type, &participant.entity_id, "").entity;
+        let event = target("event", &participant.event_id, "").entity;
+        add(&missing, &event, &|title| format!("「{title}」的参与者"));
+    }
+    for relation in &snapshot.relations {
+        for (missing, user) in [
+            (&relation.source, &relation.target),
+            (&relation.target, &relation.source),
+        ] {
+            add(missing, user, &|title| {
+                format!("「{title}」的关系“{}”", relation.relation_type)
             });
         }
+    }
+    for deleted in &snapshot.deleted {
+        let EntityRef {
+            entity_type,
+            entity_id,
+        } = &deleted.entity;
+        let Some(uses) = uses.remove(&(entity_type.as_str(), entity_id.as_str())) else {
+            continue;
+        };
+        let mut targets: Vec<AuditTarget> = Vec::new();
+        let mut places = Vec::new();
+        for (user, place) in uses {
+            if !targets.contains(&user) {
+                targets.push(user);
+            }
+            if !places.contains(&place) {
+                places.push(place);
+            }
+        }
+        let listed = places[..places.len().min(LISTED_PLACES)].join("、");
+        let more = if places.len() > LISTED_PLACES {
+            format!("等 {} 处", places.len())
+        } else {
+            String::new()
+        };
+        issues.push(AuditIssue {
+            key: format!("deleted:{entity_id}"),
+            severity: AuditSeverity::Warning,
+            title: format!("「{}」已经删除，还有地方用到", deleted.title),
+            detail: format!("用到的有{listed}{more}。去掉引用后文字会留下，关系和参与记录会移除。"),
+            targets,
+            remedy: Remedy::Deleted {
+                entity: deleted.entity.clone(),
+                title: deleted.title.clone(),
+            },
+            fingerprint: None,
+            kept: None,
+        });
+    }
+}
+
+struct Named<'a> {
+    target: AuditTarget,
+    /// 同类对象才互相比较；词条按类型区分。
+    group: &'a str,
+    label: &'a str,
+    aliases: &'a [String],
+}
+
+fn shared_names(snapshot: &LibraryProjectSnapshot, issues: &mut Vec<AuditIssue>) {
+    let entries = snapshot.entries.iter().map(|entry| Named {
+        target: target("entry", &entry.id, &entry.title),
+        group: &entry.entry_type,
+        label: if entry.entry_type.trim().is_empty() {
+            "词条"
+        } else {
+            &entry.entry_type
+        },
+        aliases: &[],
+    });
+    let characters = snapshot.characters.iter().map(|character| Named {
+        target: target("character", &character.id, &character.name),
+        group: "character",
+        label: "角色",
+        aliases: &character.aliases,
+    });
+    let events = snapshot.events.iter().map(|event| Named {
+        target: target("event", &event.id, &event.title),
+        group: "event",
+        label: "事件",
+        aliases: &[],
+    });
+    let objects: Vec<_> = entries.chain(characters).chain(events).collect();
+    let mut named: BTreeMap<_, (String, Vec<&Named>)> = BTreeMap::new();
+    for object in &objects {
+        let mut seen = HashSet::new();
+        for name in std::iter::once(&object.target.title).chain(object.aliases) {
+            let folded = name.trim().to_lowercase();
+            if !folded.is_empty() && seen.insert(folded.clone()) {
+                named
+                    .entry((&object.target.entity.entity_type, object.group, folded))
+                    .or_insert_with(|| (name.trim().into(), Vec::new()))
+                    .1
+                    .push(object);
+            }
+        }
+    }
+    // 同一批对象共用几个名称时合成一个问题。
+    let mut groups: BTreeMap<String, (Vec<String>, Vec<&Named>)> = BTreeMap::new();
+    for (name, objects) in named.into_values().filter(|(_, objects)| objects.len() > 1) {
+        let ids = objects
+            .iter()
+            .map(|object| object.target.entity.entity_id.clone());
+        groups
+            .entry(group_key("same-name", ids))
+            .or_insert_with(|| (Vec::new(), objects))
+            .0
+            .push(name);
+    }
+    for (key, (names, objects)) in groups {
+        let shared = names
+            .iter()
+            .map(|name| format!("「{name}」"))
+            .collect::<Vec<_>>()
+            .join("");
+        let count = match objects.len() {
+            2 => "两".into(),
+            count => count.to_string(),
+        };
+        issues.push(AuditIssue {
+            key,
+            severity: AuditSeverity::Warning,
+            title: format!("{count}个{}都叫{shared}", objects[0].label),
+            detail: "写到这个名称时分不清指的是哪一个，也不会提示转为引用。可以给其中一个改名。"
+                .into(),
+            targets: objects.iter().map(|object| object.target.clone()).collect(),
+            remedy: Remedy::Edit,
+            fingerprint: Some(names.join("\n")),
+            kept: None,
+        });
     }
 }
 
@@ -297,12 +527,13 @@ fn linkable_fields(
                     text.trim()
                 ),
                 targets: vec![source.clone()],
-                suggestions: Vec::new(),
-                link: Some(ObjectRef {
+                remedy: Remedy::Link(ObjectRef {
                     source: source.entity.clone(),
                     field: name.into(),
                     target: found.clone(),
                 }),
+                fingerprint: None,
+                kept: None,
             });
         }
     }
@@ -317,8 +548,9 @@ fn incomplete_objects(snapshot: &LibraryProjectSnapshot, issues: &mut Vec<AuditI
             title: "资料不完整".into(),
             detail: format!("「{title}」缺少{missing}"),
             targets: vec![target(entity_type, id, title)],
-            suggestions: Vec::new(),
-            link: None,
+            remedy: Remedy::Edit,
+            fingerprint: None,
+            kept: None,
         });
     };
     for entry in &snapshot.entries {
@@ -388,8 +620,9 @@ fn isolated_objects(
                 title: "没有任何关联".into(),
                 detail: format!("「{title}」未与其他对象建立关系"),
                 targets: vec![target(entity_type, id, title)],
-                suggestions: Vec::new(),
-                link: None,
+                remedy: Remedy::Edit,
+                fingerprint: None,
+                kept: None,
             });
         }
     }

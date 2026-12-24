@@ -14,7 +14,7 @@ fn runs_migrations_against_file_database() {
 
     migrations::run_migrations(&mut connection).expect("migrations run");
 
-    assert_eq!(migrations::current_schema_version(&connection).unwrap(), 8);
+    assert_eq!(migrations::current_schema_version(&connection).unwrap(), 9);
     let mut columns = connection
         .prepare("PRAGMA table_info(document_chunks)")
         .expect("pragma prepares");

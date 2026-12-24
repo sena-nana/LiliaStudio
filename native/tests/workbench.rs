@@ -546,10 +546,94 @@ fn audit_turns_matching_text_into_a_link() {
     bench.leave();
     let links = bench.stored().references.len();
     bench.click("检查");
+    assert!(!bench.sees("阵营可以改为引用"), "建议先收着");
+    bench.click("建议");
     bench.assert_sees("阵营可以改为引用");
     bench.click("改为引用");
     assert_eq!(bench.stored().references.len(), links + 1);
     assert!(!bench.sees("阵营可以改为引用"));
+}
+
+#[test]
+fn a_conflict_is_settled_without_leaving_the_audit() {
+    let mut bench = Bench::sample();
+    let certain = |bench: &Bench, object: &str| {
+        let rules = bench.stored().axioms;
+        rules
+            .iter()
+            .find(|rule| rule.object == object)
+            .unwrap()
+            .certainty
+            == 1.0
+    };
+    // 规则的档案开着，处理完再回去看到的是新的说法。
+    bench.open("规则", "银港 冬季状态 全年通航");
+    bench.click("检查");
+    bench.click("以封冻三个月为准");
+    assert!(certain(&bench, "封冻三个月") && !certain(&bench, "全年通航"));
+    bench.assert_sees("没有要处理的问题。");
+    bench.open("规则", "银港 冬季状态 全年通航");
+    bench.assert_sees("只是传闻，与确定的“银港 冬季状态 封冻三个月”说法不同。");
+    bench.click("撤销");
+    assert!(certain(&bench, "全年通航"));
+    assert!(!bench.sees("只是传闻，与确定的“银港 冬季状态 封冻三个月”说法不同。"));
+}
+
+#[test]
+fn a_rule_is_either_certain_or_a_rumor() {
+    let mut bench = Bench::sample();
+    bench.open("规则", "银港 冬季状态 全年通航");
+    bench.menu("属性");
+    bench.click("确定度");
+    bench.click("传闻");
+    bench.leave();
+    bench.assert_sees("只是传闻，与确定的“银港 冬季状态 封冻三个月”说法不同。");
+    let rumors = bench.stored().axioms;
+    assert_eq!(rumors.iter().filter(|rule| rule.certainty < 1.0).count(), 1);
+}
+
+#[test]
+fn keeping_both_needs_a_reason_and_can_be_taken_back() {
+    let mut bench = Bench::sample();
+    bench.click("检查");
+    bench.click("都保留");
+    bench.press("Enter", false);
+    assert!(bench.stored().waivers.is_empty());
+    bench.press("Escape", false);
+    bench.click("都保留");
+    bench.type_text("账册是伪造的");
+    bench.press("Enter", false);
+    assert_eq!(bench.stored().waivers[0].reason, "账册是伪造的");
+    bench.assert_sees("没有要处理的问题。");
+    bench.click("有意保留");
+    bench.assert_sees("账册是伪造的");
+    bench.click("重新提醒");
+    assert!(bench.stored().waivers.is_empty());
+    assert!(!bench.sees("没有要处理的问题。"));
+}
+
+#[test]
+fn settling_one_issue_opens_the_next() {
+    let mut bench = Bench::sample();
+    bench.open("角色", "罗恩");
+    bench.menu("删除");
+    bench.click("检查");
+    bench.assert_sees("以全年通航为准");
+    assert!(!bench.sees("去掉引用"));
+    bench.click("以全年通航为准");
+    let relations = bench.stored().relations.len();
+    bench.click("去掉引用");
+    assert_eq!(bench.stored().relations.len(), relations - 1);
+    bench.assert_sees("没有要处理的问题。");
+    bench.click_last("撤销");
+    assert_eq!(bench.stored().relations.len(), relations);
+    bench.click("「罗恩」已经删除，还有地方用到");
+    bench.click("恢复「罗恩」");
+    assert!(bench
+        .stored()
+        .characters
+        .iter()
+        .any(|item| item.name == "罗恩"));
 }
 
 #[test]

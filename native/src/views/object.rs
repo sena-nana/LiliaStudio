@@ -2,7 +2,11 @@
 
 use std::sync::Arc;
 
-use ameya_core::domain::{object_ref::LINK_FIELDS, relation::EntityRef};
+use ameya_core::domain::{
+    axiom::{is_rumor, RUMOR},
+    object_ref::LINK_FIELDS,
+    relation::EntityRef,
+};
 use nana_ui::{
     code_editor::{RichTextEditor, RichTextEditorEvent},
     css,
@@ -215,8 +219,15 @@ fn state(ui: Ui, kind: Kind) -> String {
                 forms.axiom.scope_time.clone(),
                 forms.axiom.scope_location.clone(),
             ]);
-            let doubt = if forms.axiom.certainty < 1.0 {
-                "只是传闻".to_string()
+            let doubt = if is_rumor(forms.axiom.certainty) {
+                let disputed = ui.current().and_then(|rule| {
+                    ui.disputes
+                        .with(|disputes| disputes.get(&rule.entity_id).cloned())
+                });
+                match disputed {
+                    Some(rule) => format!("只是传闻，与确定的“{rule}”说法不同"),
+                    None => "只是传闻".into(),
+                }
             } else {
                 String::new()
             };
@@ -348,18 +359,42 @@ fn details(ui: Ui, kind: Kind) -> AnyView {
                         form.scope_location(),
                         form.links(),
                     ),
-                    number(
-                        ui,
-                        "确定度",
-                        "0 到 1，低于 1 表示传闻或推测",
-                        form.certainty(),
-                    ),
+                    own(ui, "确定度", certainty(ui)),
                     text(ui, "标签", "用逗号分隔", form.tags()),
                 )),
             )
                 .into_any()
         }
     }
+}
+
+fn certainty(ui: Ui) -> impl IntoView {
+    const RULE: &str = "rule";
+    const TALE: &str = "rumor";
+    let certainty = ui.forms.axiom().certainty();
+    select()
+        .label(Some(Arc::from("确定度")))
+        .width(Some(LengthSpec::Fill))
+        .options(|| {
+            vec![
+                SelectOption::new(RULE, "确定"),
+                SelectOption::new(TALE, "传闻"),
+            ]
+        })
+        .value(move || {
+            Some(Arc::from(if is_rumor(certainty.get()) {
+                TALE
+            } else {
+                RULE
+            }))
+        })
+        .on(move |event: &SelectChanged| {
+            let rumor = event.value.as_ref() == TALE;
+            // 再选一次同样的说法时保留原来的数值。
+            if rumor != is_rumor(certainty.get_untracked()) {
+                certainty.set(if rumor { RUMOR } else { 1.0 });
+            }
+        })
 }
 
 fn entry_status(ui: Ui) -> impl IntoView {

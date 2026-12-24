@@ -12,11 +12,12 @@ use ameya_core::{
     ai::settings::AiProviderKind,
     domain::{
         character_trait_delta::CharacterTraitDeltaRecordDraft,
+        check_waiver::CheckWaiver,
         project::ProjectDraft,
         relation::{EntityRef, RelationDraft},
     },
     services::{
-        audit::audit_snapshot,
+        audit::{audit_snapshot, disputed_rumors},
         batch::{BatchChange, BatchUndo},
         jobs::{AiJob, JobInput},
         prompts::PromptTemplateDraft,
@@ -162,16 +163,13 @@ impl<S: StudioSource> AmeyaApp<S> {
 
     fn load_library(&self) -> Result<(), String> {
         let studio = self.studio()?;
-        let (library, deleted) = match self.ui.project_id.get_untracked() {
-            Some(project) => (
-                studio.snapshot(&project)?,
-                studio.deleted_objects(&project)?,
-            ),
+        let library = match self.ui.project_id.get_untracked() {
+            Some(project) => studio.snapshot(&project)?,
             None => Default::default(),
         };
-        self.ui.issues.set(audit_snapshot(&library));
+        self.ui.set_issues(audit_snapshot(&library));
+        self.ui.disputes.set(disputed_rumors(&library));
         self.ui.library.set(library);
-        self.ui.deleted.set(deleted);
         Ok(())
     }
 
@@ -185,8 +183,10 @@ impl<S: StudioSource> AmeyaApp<S> {
         self.ui.ask_target.set(Some("".into()));
         self.ui.job_id.set(None);
         self.ui.index.set(None);
+        self.ui.issue_open.set(None);
         self.edit(None);
         self.load_library()?;
+        self.ui.enter_audit();
         self.load_jobs()?;
         self.save_preferences()
     }
@@ -734,8 +734,49 @@ impl<S: StudioSource> AmeyaApp<S> {
             BatchUndo::RemoveTag(tag, _) => format!("已给 {count} 项加上标签「{tag}」"),
             BatchUndo::SetEntryTypes(_) => format!("已改 {count} 项的类型"),
             BatchUndo::Restore(_) => format!("已删除 {count} 项"),
+            BatchUndo::SetCertainties(_) => format!("已把 {count} 条规则改为传闻"),
+            BatchUndo::Reattach { .. } => format!("已去掉 {count} 处引用"),
         };
         self.post(Notice::message(text, ToastTone::Info).action("撤销", Msg::UndoBatch(undo)));
+        Ok(())
+    }
+
+    /// 处理检查页的一个问题。
+    fn resolve(&mut self, entity: EntityRef, change: BatchChange) -> Result<(), String> {
+        let text = match &change {
+            BatchChange::Doubt => "已把另一条改为传闻",
+            _ => "已去掉引用",
+        };
+        let undo = self.studio()?.change_objects(&[entity], change)?;
+        self.load_library()?;
+        self.edit(self.ui.selection.get_untracked());
+        self.post(Notice::message(text, ToastTone::Success).action("撤销", Msg::UndoBatch(undo)));
+        Ok(())
+    }
+
+    fn keep_issue(&mut self, key: String, reason: String) -> Result<(), String> {
+        let fingerprint = self.ui.issues.with_untracked(|issues| {
+            issues
+                .iter()
+                .find(|issue| issue.key == key)
+                .and_then(|issue| issue.fingerprint.clone())
+        });
+        let Some(fingerprint) = fingerprint else {
+            return Ok(());
+        };
+        self.studio()?.keep_issue(
+            &self.project_id()?,
+            CheckWaiver {
+                issue_key: key.clone(),
+                fingerprint,
+                reason,
+            },
+        )?;
+        self.load_library()?;
+        self.post(
+            Notice::message("已保留，相关内容改动后会重新提醒", ToastTone::Success)
+                .action("撤销", Msg::UnkeepIssue(key)),
+        );
         Ok(())
     }
 
@@ -1235,7 +1276,12 @@ impl<S: StudioSource> AmeyaApp<S> {
         let stays = self.stays(&message);
         match message {
             Msg::Go(Area::Settings) => self.open_settings(self.ui.settings_page.get_untracked())?,
-            Msg::Go(area) => self.ui.area.set(area),
+            Msg::Go(area) => {
+                if area == Area::Audit {
+                    self.ui.enter_audit();
+                }
+                self.ui.area.set(area);
+            }
             Msg::ShowShelf(shelf) => {
                 self.show(shelf);
                 self.edit(None);
@@ -1288,6 +1334,12 @@ impl<S: StudioSource> AmeyaApp<S> {
             }
             Msg::Batch(change) => self.batch(change)?,
             Msg::UndoBatch(undo) => self.undo_batch(&undo)?,
+            Msg::Resolve(entity, change) => self.resolve(entity, change)?,
+            Msg::KeepIssue { key, reason } => self.keep_issue(key, reason)?,
+            Msg::UnkeepIssue(key) => {
+                self.studio()?.unkeep_issue(&self.project_id()?, &key)?;
+                self.load_library()?;
+            }
             Msg::RestoreVersion(id) => {
                 let entity = self.studio()?.restore_version(&id)?;
                 self.load_library()?;
@@ -1803,6 +1855,10 @@ impl<S: StudioSource> ApplicationState for AmeyaApp<S> {
             if escape && !input.disposition.handled && self.palette.is_none() {
                 if self.ui.writing.with_untracked(Option::is_some) {
                     self.abandon(cx, document)?;
+                    return Ok(RuntimeProgramUpdate::redraw(id));
+                }
+                if self.ui.area.get_untracked() == Area::Audit && self.ui.keeping.get_untracked() {
+                    self.ui.keeping.set(false);
                     return Ok(RuntimeProgramUpdate::redraw(id));
                 }
                 if self.ui.batch.with_untracked(Option::is_some) {

@@ -28,6 +28,29 @@ pub fn sync_object(connection: &Connection, entity: &EntityRef) -> rusqlite::Res
     Ok(())
 }
 
+/// 正文、字段或参与者里用到 `target` 的对象，不重复。
+pub fn referring_objects(
+    connection: &Connection,
+    target: &EntityRef,
+) -> rusqlite::Result<Vec<EntityRef>> {
+    let mut statement = connection.prepare(
+        "SELECT source_type, source_id FROM object_refs
+         WHERE target_type = ?1 AND target_id = ?2
+         UNION
+         SELECT 'event', event_id FROM event_participants
+         WHERE entity_type = ?1 AND entity_id = ?2",
+    )?;
+    let sources = statement
+        .query_map(params![target.entity_type, target.entity_id], |row| {
+            Ok(EntityRef {
+                entity_type: row.get(0)?,
+                entity_id: row.get(1)?,
+            })
+        })?
+        .collect();
+    sources
+}
+
 /// 用 `links` 替换对象的全部字段引用，没有列出的字段只剩文字。
 pub fn replace_links(
     connection: &Connection,

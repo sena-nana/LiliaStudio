@@ -3,26 +3,42 @@
 use rusqlite::Connection;
 
 use crate::domain::{
-    axiom::AxiomRepository, character::CharacterRepository, entry::EntryRepository,
-    event::EventRepository, relation::EntityRef,
+    axiom::{is_rumor, AxiomRepository, RUMOR},
+    character::CharacterRepository,
+    entry::EntryRepository,
+    event::EventRepository,
+    relation::{EntityRef, RelationRepository},
 };
 
-use super::history::{edit_object, ObjectContent};
+use super::{
+    history::{drop_references, edit_object, revert_edit, ObjectContent, ObjectEdit},
+    references::referring_objects,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchChange {
     AddTag(String),
     /// 只对词条有效。
     SetEntryType(String),
+    /// 把规则改为传闻，只对规则有效。
+    Doubt,
+    /// 去掉其他对象对它们的引用、关系和参与记录，正文里的名称保留。
+    Detach,
     Delete,
 }
 
 /// 实际发生的改动，用来撤销。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum BatchUndo {
     RemoveTag(String, Vec<EntityRef>),
     /// 每个词条原来的类型。
     SetEntryTypes(Vec<(EntityRef, String)>),
+    /// 每条规则原来的确定度。
+    SetCertainties(Vec<(EntityRef, f64)>),
+    Reattach {
+        edits: Vec<ObjectEdit>,
+        relations: Vec<String>,
+    },
     Restore(Vec<EntityRef>),
 }
 
@@ -32,6 +48,8 @@ impl BatchUndo {
         match self {
             Self::RemoveTag(_, entities) | Self::Restore(entities) => entities.len(),
             Self::SetEntryTypes(entries) => entries.len(),
+            Self::SetCertainties(rules) => rules.len(),
+            Self::Reattach { edits, relations } => edits.len() + relations.len(),
         }
     }
 
@@ -76,6 +94,38 @@ pub fn change_objects(
             }
             Ok(BatchUndo::SetEntryTypes(previous))
         }
+        BatchChange::Doubt => {
+            let mut previous = Vec::new();
+            for entity in entities {
+                let mut before = None;
+                edit_object(connection, entity, |content| {
+                    before = certainty(content)
+                        .filter(|value| !is_rumor(**value))
+                        .map(|value| std::mem::replace(value, RUMOR));
+                    before.is_some()
+                })?;
+                previous.extend(before.map(|before| (entity.clone(), before)));
+            }
+            Ok(BatchUndo::SetCertainties(previous))
+        }
+        BatchChange::Detach => {
+            let mut edits = Vec::new();
+            let mut dropped = Vec::new();
+            let relations = RelationRepository::new(connection);
+            for entity in entities {
+                for source in referring_objects(connection, entity)? {
+                    edits.extend(drop_references(connection, &source, entity)?);
+                }
+                for relation in relations.list_linked(entity)? {
+                    relations.soft_delete(&relation.id)?;
+                    dropped.push(relation.id);
+                }
+            }
+            Ok(BatchUndo::Reattach {
+                edits,
+                relations: dropped,
+            })
+        }
         BatchChange::Delete => {
             for entity in entities {
                 delete_object(connection, entity)?;
@@ -102,6 +152,24 @@ pub fn undo_change(connection: &Connection, undo: &BatchUndo) -> rusqlite::Resul
                 edit_object(connection, entity, |content| {
                     set_entry_type(content, entry_type) != *entry_type
                 })?;
+            }
+        }
+        BatchUndo::SetCertainties(rules) => {
+            for (entity, before) in rules {
+                edit_object(connection, entity, |content| {
+                    certainty(content)
+                        .filter(|value| is_rumor(**value))
+                        .map(|value| *value = *before)
+                        .is_some()
+                })?;
+            }
+        }
+        BatchUndo::Reattach { edits, relations } => {
+            for edit in edits.iter().rev() {
+                revert_edit(connection, edit)?;
+            }
+            for relation in relations {
+                RelationRepository::new(connection).restore(relation)?;
             }
         }
         BatchUndo::Restore(entities) => {
@@ -149,5 +217,12 @@ fn set_entry_type(content: &mut ObjectContent, entry_type: &str) -> String {
     match content {
         ObjectContent::Entry(item) => std::mem::replace(&mut item.entry_type, entry_type.into()),
         _ => entry_type.into(),
+    }
+}
+
+fn certainty(content: &mut ObjectContent) -> Option<&mut f64> {
+    match content {
+        ObjectContent::Axiom(item) => Some(&mut item.certainty),
+        _ => None,
     }
 }

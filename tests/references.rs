@@ -11,7 +11,7 @@ use ameya_core::{
         project::ProjectDraft,
         relation::EntityRef,
     },
-    services::audit::audit_snapshot,
+    services::audit::{audit_snapshot, Remedy},
     studio::Studio,
 };
 
@@ -166,7 +166,7 @@ fn mentions_of_deleted_objects_keep_their_name_and_are_reported() {
     let reported = || {
         audit_snapshot(&bench.studio.snapshot(&bench.project).unwrap())
             .iter()
-            .any(|issue| issue.key.starts_with("mention:"))
+            .any(|issue| issue.key.starts_with("deleted:"))
     };
     assert!(!reported());
 
@@ -238,7 +238,10 @@ fn matching_field_text_is_suggested_and_follows_renames_once_linked() {
     let suggested = || -> Vec<_> {
         audit_snapshot(&bench.studio.snapshot(&bench.project).unwrap())
             .into_iter()
-            .filter_map(|issue| issue.link)
+            .filter_map(|issue| match issue.remedy {
+                Remedy::Link(link) => Some(link),
+                _ => None,
+            })
             .collect()
     };
     let links = suggested();
@@ -281,7 +284,9 @@ fn ambiguous_names_and_wrong_kinds_are_not_linked() {
         .save_axiom(None, rule(&bench.project), &[])
         .unwrap();
     let issues = audit_snapshot(&bench.studio.snapshot(&bench.project).unwrap());
-    assert!(issues.iter().all(|issue| issue.link.is_none()));
+    assert!(issues
+        .iter()
+        .all(|issue| !matches!(issue.remedy, Remedy::Link(_))));
 
     let link = |field: &str| FieldLink {
         field: field.into(),
@@ -298,7 +303,7 @@ fn ambiguous_names_and_wrong_kinds_are_not_linked() {
     let issues = audit_snapshot(&bench.studio.snapshot(&bench.project).unwrap());
     assert!(issues
         .iter()
-        .any(|issue| issue.title == "主语引用了已删除的对象"));
+        .any(|issue| issue.detail.contains("「老灯塔」的主语")));
 }
 
 #[test]

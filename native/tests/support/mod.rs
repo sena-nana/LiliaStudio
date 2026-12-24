@@ -196,6 +196,25 @@ impl Bench {
         self.settle();
     }
 
+    /// 点击最靠下的一个，例如最新一条通知里的操作。
+    #[track_caller]
+    pub fn click_last(&mut self, label: &str) {
+        let point = self
+            .nodes()
+            .into_iter()
+            .filter(|node| node.role == "button" && node.label.as_deref() == Some(label))
+            .map(|node| {
+                (
+                    node.bounds.x + node.bounds.width / 2.0,
+                    node.bounds.y + node.bounds.height / 2.0,
+                )
+            })
+            .max_by(|left, right| left.1.total_cmp(&right.1))
+            .expect("界面上有这个按钮");
+        self.host.click(WINDOW, point).unwrap();
+        self.settle();
+    }
+
     /// 按住 `Ctrl` 点击。
     #[track_caller]
     pub fn pick(&mut self, label: &str) {

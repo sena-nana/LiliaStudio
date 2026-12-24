@@ -6,10 +6,10 @@ use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 
 use crate::domain::{
-    axiom::{AxiomDraft, AxiomRepository},
+    axiom::{is_rumor, AxiomDraft, AxiomRepository},
     character::{CharacterDraft, CharacterRepository},
     entry::{EntryDraft, EntryRepository},
-    entry_rich_text::entry_rich_text_to_plain_text,
+    entry_rich_text::{entry_rich_text_to_plain_text, rewrite_mentions},
     event::{EventDraft, EventParticipantDraft, EventRepository},
     object_ref::{FieldLink, ObjectRef, ObjectRefRepository, MENTION_FIELD},
     relation::EntityRef,
@@ -102,6 +102,72 @@ pub fn edit_object(
         )?;
     }
     Ok(changed)
+}
+
+/// 对象在一次修改前后的内容。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObjectEdit {
+    pub entity: EntityRef,
+    before: ObjectSnapshot,
+    after: ObjectSnapshot,
+}
+
+/// 去掉一个对象里对 `target` 的全部引用：正文和字段保留文字，参与记录移除。
+pub fn drop_references(
+    connection: &Connection,
+    entity: &EntityRef,
+    target: &EntityRef,
+) -> rusqlite::Result<Option<ObjectEdit>> {
+    let Some((_, before, _)) = capture(connection, entity)? else {
+        return Ok(None);
+    };
+    let mut after = before.clone();
+    after.links.retain(|link| link.target != *target);
+    for document in after.content.documents() {
+        let rewritten = rewrite_mentions(document, |mentioned, label| {
+            (mentioned != target).then(|| (mentioned.clone(), label.into()))
+        });
+        if let Some(rewritten) = rewritten {
+            *document = rewritten;
+        }
+    }
+    if let ObjectContent::Event(_, participants) = &mut after.content {
+        participants.retain(|participant| {
+            participant.entity_type != target.entity_type
+                || participant.entity_id != target.entity_id
+        });
+    }
+    if after == before {
+        return Ok(None);
+    }
+    write_object(
+        connection,
+        Some(&entity.entity_id),
+        after,
+        VersionSource::Edit,
+    )?;
+    Ok(
+        capture(connection, entity)?.map(|(_, after, _)| ObjectEdit {
+            entity: entity.clone(),
+            before,
+            after,
+        }),
+    )
+}
+
+/// 对象之后又有修改时不动它，以免覆盖新写的内容。
+pub fn revert_edit(connection: &Connection, edit: &ObjectEdit) -> rusqlite::Result<()> {
+    let unchanged =
+        capture(connection, &edit.entity)?.is_some_and(|(_, current, _)| current == edit.after);
+    if unchanged {
+        write_object(
+            connection,
+            Some(&edit.entity.entity_id),
+            edit.before.clone(),
+            VersionSource::Edit,
+        )?;
+    }
+    Ok(())
 }
 
 /// 把一个字段改为引用，并记入来源对象的历史。
@@ -422,6 +488,22 @@ fn capture(
 }
 
 impl ObjectContent {
+    /// 能写 `@` 引用的长文字，与 `text_columns` 一致。
+    fn documents(&mut self) -> Vec<&mut String> {
+        match self {
+            Self::Entry(item) => vec![&mut item.summary, &mut item.body],
+            Self::Character(item) => vec![
+                &mut item.summary,
+                &mut item.appearance,
+                &mut item.goals,
+                &mut item.motivations,
+                &mut item.fears,
+            ],
+            Self::Event(item, _) => vec![&mut item.description, &mut item.outcome],
+            Self::Axiom(item) => vec![&mut item.natural_language],
+        }
+    }
+
     fn entity(&self, id: &str) -> EntityRef {
         let entity_type = match self {
             Self::Entry(_) => "entry",
@@ -556,7 +638,14 @@ fn fields(connection: &Connection, snapshot: &ObjectSnapshot) -> rusqlite::Resul
             rich("说明", &item.natural_language),
             plain("适用时间", &item.scope_time),
             plain("适用地点", &item.scope_location),
-            plain("确定度", &item.certainty.to_string()),
+            plain(
+                "确定度",
+                if is_rumor(item.certainty) {
+                    "传闻"
+                } else {
+                    "确定"
+                },
+            ),
             list("标签", &item.tags),
         ],
     };

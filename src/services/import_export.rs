@@ -9,6 +9,7 @@ use crate::domain::{
     character_trait_delta::{
         CharacterTraitDeltaRecord, CharacterTraitDeltaRecordDraft, CharacterTraitDeltaRepository,
     },
+    check_waiver::{CheckWaiver, CheckWaiverRepository},
     entry::{Entry, EntryDraft, EntryRepository},
     entry_rich_text::normalize_entry_rich_text,
     event::{Event, EventDraft, EventParticipant, EventParticipantDraft, EventRepository},
@@ -17,7 +18,9 @@ use crate::domain::{
     relation::{EntityRef, Relation, RelationDraft, RelationRepository},
 };
 use crate::services::{
+    audit::{audit_snapshot, remap_key},
     character_growth::list_growth_workspace,
+    library::load_project_snapshot,
     references::{rewrite_documents, set_link, sync_mentions},
 };
 
@@ -39,9 +42,20 @@ pub struct ProjectArchive {
     /// 字段引用；正文引用随正文保存，不重复写出。
     #[serde(default)]
     pub links: Vec<ObjectRef>,
+    /// 版本 4 新增：有意保留的检查问题。
+    #[serde(default)]
+    pub waivers: Vec<ArchivedWaiver>,
 }
 
-pub const ARCHIVE_VERSION: u32 = 3;
+/// 指纹取决于内容，导入后重新计算。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchivedWaiver {
+    pub issue_key: String,
+    pub reason: String,
+}
+
+pub const ARCHIVE_VERSION: u32 = 4;
 
 impl ProjectArchive {
     pub fn parse(json: &str) -> Result<Self, String> {
@@ -83,6 +97,15 @@ pub fn export_project(
             .list_project(project_id)?
             .into_iter()
             .filter(|reference| reference.field != MENTION_FIELD)
+            .collect(),
+        waivers: audit_snapshot(&load_project_snapshot(connection, project_id)?)
+            .into_iter()
+            .filter_map(|issue| {
+                Some(ArchivedWaiver {
+                    issue_key: issue.key,
+                    reason: issue.kept?,
+                })
+            })
             .collect(),
         project,
     })
@@ -276,6 +299,34 @@ pub fn import_project(
             confidence: relation.confidence,
             directed: relation.directed,
         })?;
+    }
+
+    if !archive.waivers.is_empty() {
+        let ids: HashMap<_, _> = id_map
+            .iter()
+            .filter_map(|(key, id)| Some((key.split_once(':')?.1, id.clone())))
+            .collect();
+        let issues = audit_snapshot(&load_project_snapshot(connection, &project.id)?);
+        let waivers = CheckWaiverRepository::new(connection);
+        for waiver in archive.waivers {
+            let Some(key) = remap_key(&waiver.issue_key, |id| ids.get(id).cloned()) else {
+                continue;
+            };
+            let fingerprint = issues
+                .iter()
+                .find(|issue| issue.key == key)
+                .and_then(|issue| issue.fingerprint.clone());
+            if let Some(fingerprint) = fingerprint {
+                waivers.save(
+                    &project.id,
+                    &CheckWaiver {
+                        issue_key: key,
+                        fingerprint,
+                        reason: waiver.reason,
+                    },
+                )?;
+            }
+        }
     }
 
     Ok(ImportedProject { project })

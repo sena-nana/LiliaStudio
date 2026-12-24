@@ -382,9 +382,12 @@ fn audit_reports_conflicts_dangling_links_and_hints() {
     };
     studio.delete_object(&ron).unwrap();
     let issues = audit_snapshot(&studio.snapshot(&fixture.project_id).unwrap());
-    let titles: Vec<_> = issues.iter().map(|issue| issue.title.as_str()).collect();
-    assert!(titles.contains(&"关系指向已删除的对象"));
-    assert!(titles.contains(&"事件参与者已删除"));
+    // 一个对象不管有几处用到，都只算一个问题。
+    assert_eq!(actionable_count(&issues), 2);
+    let deleted = &issues[1];
+    assert_eq!(deleted.title, "「罗恩」已经删除，还有地方用到");
+    assert!(deleted.detail.contains("「矿脉失窃」的参与者"));
+    assert!(deleted.detail.contains("「艾琳」的关系“师徒”"));
 
     let deleted = studio.deleted_objects(&fixture.project_id).unwrap();
     assert_eq!(deleted[0].title, "罗恩");

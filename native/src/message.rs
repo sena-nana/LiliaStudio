@@ -35,6 +35,13 @@ pub enum Msg {
     /// 修改清单里选中的全部对象。
     Batch(BatchChange),
     UndoBatch(BatchUndo),
+    /// 在检查页处理一个问题，后一项是要做的修改。
+    Resolve(EntityRef, BatchChange),
+    KeepIssue {
+        key: String,
+        reason: String,
+    },
+    UnkeepIssue(String),
     RestoreVersion(String),
     RestoreBackup(String),
 
@@ -125,6 +132,7 @@ impl Msg {
                 | Self::SaveAnswer(_)
                 | Self::LinkFields(_)
                 | Self::UndoBatch(_)
+                | Self::Resolve(..)
                 | Self::RestoreVersion(_)
                 | Self::RestoreBackup(_)
                 | Self::CloseWindow

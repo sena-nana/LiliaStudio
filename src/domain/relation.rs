@@ -151,6 +151,21 @@ impl<'a> RelationRepository<'a> {
         relations
     }
 
+    /// 任意一端是这个对象的关系。
+    pub fn list_linked(&self, entity: &EntityRef) -> rusqlite::Result<Vec<Relation>> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, project_id, source_type, source_id, target_type, target_id, relation_type,
+                    description, confidence, directed, created_at, updated_at, deleted_at
+             FROM relations
+             WHERE deleted_at IS NULL
+               AND ((source_type = ?1 AND source_id = ?2) OR (target_type = ?1 AND target_id = ?2))",
+        )?;
+        let relations = statement
+            .query_map(params![entity.entity_type, entity.entity_id], map_relation)?
+            .collect();
+        relations
+    }
+
     pub fn list_project(&self, project_id: &str) -> rusqlite::Result<Vec<Relation>> {
         let mut statement = self.connection.prepare(
             "SELECT id, project_id, source_type, source_id, target_type, target_id, relation_type,

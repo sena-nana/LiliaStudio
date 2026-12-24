@@ -50,6 +50,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "object_versions",
         sql: include_str!("../../migrations/0008_object_versions.sql"),
     },
+    Migration {
+        version: 9,
+        name: "check_waivers",
+        sql: include_str!("../../migrations/0009_check_waivers.sql"),
+    },
 ];
 
 pub fn run_migrations(connection: &mut Connection) -> rusqlite::Result<()> {
@@ -116,12 +121,12 @@ mod tests {
         run_migrations(&mut connection).expect("first migration run succeeds");
         run_migrations(&mut connection).expect("second migration run succeeds");
 
-        assert_eq!(current_schema_version(&connection).unwrap(), 8);
+        assert_eq!(current_schema_version(&connection).unwrap(), 9);
         let count: i64 = connection
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(count, 8);
+        assert_eq!(count, 9);
     }
 }

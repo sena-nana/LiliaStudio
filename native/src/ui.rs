@@ -1,6 +1,9 @@
 //! 界面状态。所有字段都是 `Copy` 的信号句柄，视图读取，`app` 统一写入业务数据。
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use ameya_core::{
     ai::settings::AiProviderKind,
@@ -20,7 +23,7 @@ use ameya_core::{
         rag::RagIndexStatus,
         relation_workspace::RelationSuggestion,
     },
-    studio::{DeletedObject, Diagnostics, ThemePreference},
+    studio::{Diagnostics, ThemePreference},
 };
 use nana_ui::{
     icons_tabler as tabler,
@@ -350,7 +353,14 @@ pub struct Ui {
     pub project_id: Signal<Option<String>>,
     pub library: Signal<LibraryProjectSnapshot>,
     pub issues: Signal<Vec<AuditIssue>>,
-    pub deleted: Signal<Vec<DeletedObject>>,
+    /// 检查页展开的问题；`keeping` 表示正在为它写保留的原因。
+    pub issue_open: Signal<Option<String>>,
+    pub keeping: Signal<bool>,
+    pub keep_reason: Signal<String>,
+    pub hints_open: Signal<bool>,
+    pub kept_open: Signal<bool>,
+    /// 与确定的规则说法不同的传闻，以及那条规则的说法。
+    pub disputes: Signal<HashMap<String, String>>,
 
     /// 最近打开的对象，从新到旧。
     pub recent: Signal<Vec<EntityRef>>,
@@ -455,7 +465,12 @@ impl Ui {
             project_id: signal(None),
             library: signal(LibraryProjectSnapshot::default()),
             issues: signal(Vec::new()),
-            deleted: signal(Vec::new()),
+            issue_open: signal(None),
+            keeping: signal(false),
+            keep_reason: signal(String::new()),
+            hints_open: signal(false),
+            kept_open: signal(false),
+            disputes: signal(HashMap::new()),
             recent: signal(Vec::new()),
             filter: signal(String::new()),
             facet: signal(Some("".into())),
@@ -608,6 +623,45 @@ impl Ui {
                 kind => forms.title(kind).into(),
             })
         })
+    }
+
+    /// 换上新的检查结果。展开的问题处理完了，就展开它后面的一个。
+    pub fn set_issues(&self, issues: Vec<AuditIssue>) {
+        let keys = |issues: &[AuditIssue]| -> Vec<String> {
+            issues
+                .iter()
+                .filter(|issue| issue.actionable())
+                .map(|issue| issue.key.clone())
+                .collect()
+        };
+        let (before, after) = (self.issues.with_untracked(|old| keys(old)), keys(&issues));
+        if let Some(open) = self.issue_open.get_untracked() {
+            if !after.contains(&open) {
+                let next = before
+                    .iter()
+                    .skip_while(|key| **key != open)
+                    .find(|key| after.contains(key))
+                    .or_else(|| after.first());
+                self.issue_open.set(next.cloned());
+                self.keeping.set(false);
+            }
+        }
+        self.issues.set(issues);
+    }
+
+    /// 进入检查页：展开第一个问题，没有问题时展开建议。
+    pub fn enter_audit(&self) {
+        let first = self.issues.with_untracked(|issues| {
+            issues
+                .iter()
+                .find(|issue| issue.actionable())
+                .map(|issue| issue.key.clone())
+        });
+        if self.issue_open.with_untracked(Option::is_none) {
+            self.hints_open.set(first.is_none());
+            self.issue_open.set(first);
+        }
+        self.keeping.set(false);
     }
 
     pub fn forms_for(library: &LibraryProjectSnapshot, selection: Option<&Selection>) -> Forms {

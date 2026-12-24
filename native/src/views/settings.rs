@@ -362,11 +362,11 @@ fn data(ui: Ui) -> impl IntoView {
             (),
             (
                 when(
-                    move || ui.deleted.with(Vec::is_empty),
+                    move || ui.library.with(|library| library.deleted.is_empty()),
                     || muted("当前项目没有删除的对象。").css(css! { padding: theme(space-md) 0; }),
                 ),
                 each(
-                    ui.deleted,
+                    computed(move || ui.library.with(|library| library.deleted.clone())),
                     |item| (entity_key(&item.entity), item.deleted_at.clone()),
                     |item| {
                         let kind = Kind::of(&item.entity).map(Kind::label).unwrap_or_default();

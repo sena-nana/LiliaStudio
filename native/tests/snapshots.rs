@@ -124,7 +124,17 @@ fn links(theme: ThemePreference, tag: &str) {
     shot(&mut bench, tag, "link-candidates");
     bench.write("阵营", "银港商会");
     bench.click("检查");
+    bench.click("建议");
     shot(&mut bench, tag, "link-audit");
+    bench.click("都保留");
+    bench.type_text("账册是伪造的");
+    shot(&mut bench, tag, "audit-keep");
+    bench.press("Enter", false);
+    bench.open("角色", "塞拉");
+    bench.menu("删除");
+    bench.click("检查");
+    bench.click("有意保留");
+    shot(&mut bench, tag, "audit-kept");
     bench.open("角色", "罗恩");
     bench.write("动机", "弥补过错");
     bench.leave();

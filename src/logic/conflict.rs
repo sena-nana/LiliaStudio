@@ -1,55 +1,58 @@
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Fact {
-    pub id: String,
-    pub subject: String,
-    pub predicate: String,
-    pub object: String,
-    pub scope_time: String,
-    pub scope_location: String,
+/// 一处文字，以及它引用的对象。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Term<'a> {
+    pub text: &'a str,
+    pub link: Option<&'a str>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LogicConflict {
-    pub fact_ids: [String; 2],
-    pub message: String,
-    /// 至少一条规则没有限定时间或地点。
-    pub scope_unbounded: bool,
-}
-
-/// 同一主语和谓词在重叠范围内给出不同宾语即视为冲突；空范围表示全局。
-pub fn detect_conflicts(facts: &[Fact]) -> Vec<LogicConflict> {
-    let mut conflicts = Vec::new();
-    for (index, left) in facts.iter().enumerate() {
-        for right in &facts[index + 1..] {
-            if same(&left.subject, &right.subject)
-                && same(&left.predicate, &right.predicate)
-                && !same(&left.object, &right.object)
-                && overlaps(&left.scope_time, &right.scope_time)
-                && overlaps(&left.scope_location, &right.scope_location)
-            {
-                conflicts.push(LogicConflict {
-                    fact_ids: [left.id.clone(), right.id.clone()],
-                    message: format!(
-                        "「{} {}」同时被定义为「{}」和「{}」",
-                        left.subject.trim(),
-                        left.predicate.trim(),
-                        left.object.trim(),
-                        right.object.trim()
-                    ),
-                    scope_unbounded: [left, right].iter().any(|fact| {
-                        fact.scope_time.trim().is_empty() || fact.scope_location.trim().is_empty()
-                    }),
-                });
-            }
+impl Term<'_> {
+    /// 两边都有引用时比较对象，否则比较文字。
+    fn same(&self, other: &Self) -> bool {
+        match (self.link, other.link) {
+            (Some(left), Some(right)) => left == right,
+            _ => same(self.text, other.text),
         }
     }
-    conflicts
+
+    fn overlaps(&self, other: &Self) -> bool {
+        blank(self.text) || blank(other.text) || self.same(other)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fact<'a> {
+    pub subject: Term<'a>,
+    pub predicate: &'a str,
+    pub object: Term<'a>,
+    pub scope_time: &'a str,
+    pub scope_location: Term<'a>,
+}
+
+impl Fact<'_> {
+    /// 同一主语和谓语在重叠范围内给出不同宾语；空范围表示全局，没写完的不算。
+    pub fn contradicts(&self, other: &Self) -> bool {
+        self.complete()
+            && other.complete()
+            && self.subject.same(&other.subject)
+            && same(self.predicate, other.predicate)
+            && !self.object.same(&other.object)
+            && (blank(self.scope_time)
+                || blank(other.scope_time)
+                || same(self.scope_time, other.scope_time))
+            && self.scope_location.overlaps(&other.scope_location)
+    }
+
+    fn complete(&self) -> bool {
+        ![self.subject.text, self.predicate, self.object.text]
+            .into_iter()
+            .any(blank)
+    }
+}
+
+fn blank(text: &str) -> bool {
+    text.trim().is_empty()
 }
 
 fn same(left: &str, right: &str) -> bool {
     left.trim().to_lowercase() == right.trim().to_lowercase()
-}
-
-fn overlaps(left: &str, right: &str) -> bool {
-    left.trim().is_empty() || right.trim().is_empty() || same(left, right)
 }

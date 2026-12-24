@@ -39,6 +39,14 @@ pub struct AxiomDraft {
     pub tags: Vec<String>,
 }
 
+/// 改为传闻时写入的确定度；已经低于 1 的保留原值。
+pub const RUMOR: f64 = 0.5;
+
+/// 确定度等于 1 为确定，小于 1 为传闻。
+pub fn is_rumor(certainty: f64) -> bool {
+    certainty < 1.0
+}
+
 pub struct AxiomRepository<'a> {
     connection: &'a Connection,
 }
