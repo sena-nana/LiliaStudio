@@ -47,6 +47,7 @@ fn project_search_finds_matches_across_core_entities() {
             goals: String::new(),
             motivations: String::new(),
             fears: String::new(),
+            voice: String::new(),
             faction: String::new(),
             tags: vec![],
         })
@@ -59,6 +60,7 @@ fn project_search_finds_matches_across_core_entities() {
                 description: "月光阔剑首次被公开使用。".into(),
                 time_label: "第三纪".into(),
                 sort_key: 1,
+                undated: false,
                 start_label: String::new(),
                 end_label: String::new(),
                 location: String::new(),
@@ -77,6 +79,7 @@ fn project_search_finds_matches_across_core_entities() {
             object: "月光阔剑".into(),
             scope_time: String::new(),
             scope_location: String::new(),
+            span: Default::default(),
             certainty: 1.0,
             source_entity_type: None,
             source_entity_id: None,
@@ -259,6 +262,7 @@ fn project_search_matches_core_entity_fields_case_insensitively() {
             goals: String::new(),
             motivations: String::new(),
             fears: String::new(),
+            voice: String::new(),
             faction: String::new(),
             tags: vec![],
         })
@@ -271,6 +275,7 @@ fn project_search_matches_core_entity_fields_case_insensitively() {
                 description: "The city hears ARCANUM bells".into(),
                 time_label: String::new(),
                 sort_key: 1,
+                undated: false,
                 start_label: String::new(),
                 end_label: String::new(),
                 location: String::new(),
@@ -289,6 +294,7 @@ fn project_search_matches_core_entity_fields_case_insensitively() {
             object: "ARCANUM sigil".into(),
             scope_time: String::new(),
             scope_location: String::new(),
+            span: Default::default(),
             certainty: 1.0,
             source_entity_type: None,
             source_entity_id: None,
@@ -483,6 +489,7 @@ fn import_project_remaps_relation_entity_ids_to_imported_records() {
             description: String::new(),
             confidence: 1.0,
             directed: true,
+            span: Default::default(),
         })
         .unwrap();
 

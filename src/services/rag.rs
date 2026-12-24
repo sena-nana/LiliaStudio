@@ -287,11 +287,36 @@ fn character_document_text(character: &Character) -> String {
     let mut fields = Vec::new();
     push_text_field(&mut fields, "姓名", &character.name);
     push_list_field(&mut fields, "别名", &character.aliases);
-    push_text_field(&mut fields, "简介", &character.summary);
-    push_text_field(&mut fields, "外貌", &character.appearance);
-    push_text_field(&mut fields, "目标", &character.goals);
-    push_text_field(&mut fields, "动机", &character.motivations);
-    push_text_field(&mut fields, "恐惧", &character.fears);
+    push_text_field(
+        &mut fields,
+        "简介",
+        &entry_rich_text_to_plain_text(&character.summary),
+    );
+    push_text_field(
+        &mut fields,
+        "外貌",
+        &entry_rich_text_to_plain_text(&character.appearance),
+    );
+    push_text_field(
+        &mut fields,
+        "目标",
+        &entry_rich_text_to_plain_text(&character.goals),
+    );
+    push_text_field(
+        &mut fields,
+        "动机",
+        &entry_rich_text_to_plain_text(&character.motivations),
+    );
+    push_text_field(
+        &mut fields,
+        "恐惧",
+        &entry_rich_text_to_plain_text(&character.fears),
+    );
+    push_text_field(
+        &mut fields,
+        "语气",
+        &entry_rich_text_to_plain_text(&character.voice),
+    );
     push_text_field(&mut fields, "阵营", &character.faction);
     push_list_field(&mut fields, "标签", &character.tags);
     fields.join("\n")
@@ -300,13 +325,21 @@ fn character_document_text(character: &Character) -> String {
 fn event_document_text(event: &Event) -> String {
     let mut fields = Vec::new();
     push_text_field(&mut fields, "标题", &event.title);
-    push_text_field(&mut fields, "描述", &event.description);
+    push_text_field(
+        &mut fields,
+        "描述",
+        &entry_rich_text_to_plain_text(&event.description),
+    );
     push_text_field(&mut fields, "时间", &event.time_label);
     push_text_field(&mut fields, "开始", &event.start_label);
     push_text_field(&mut fields, "结束", &event.end_label);
     push_text_field(&mut fields, "地点", &event.location);
     push_text_field(&mut fields, "重要性", &event.importance.to_string());
-    push_text_field(&mut fields, "结果", &event.outcome);
+    push_text_field(
+        &mut fields,
+        "结果",
+        &entry_rich_text_to_plain_text(&event.outcome),
+    );
     push_list_field(&mut fields, "标签", &event.tags);
     fields.join("\n")
 }
@@ -321,7 +354,11 @@ fn axiom_document_text(axiom: &Axiom) -> String {
     push_text_field(&mut fields, "可信度", &axiom.certainty.to_string());
     push_optional_field(&mut fields, "来源类型", axiom.source_entity_type.as_deref());
     push_optional_field(&mut fields, "来源 ID", axiom.source_entity_id.as_deref());
-    push_text_field(&mut fields, "自然语言", &axiom.natural_language);
+    push_text_field(
+        &mut fields,
+        "自然语言",
+        &entry_rich_text_to_plain_text(&axiom.natural_language),
+    );
     push_list_field(&mut fields, "标签", &axiom.tags);
     fields.join("\n")
 }

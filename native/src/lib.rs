@@ -4,6 +4,7 @@ pub mod app;
 pub mod forms;
 pub mod graph_layout;
 pub mod message;
+pub mod name_links;
 pub mod palette;
 pub mod rich_convert;
 pub mod runner;

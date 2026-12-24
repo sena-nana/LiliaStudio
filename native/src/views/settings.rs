@@ -340,16 +340,33 @@ fn data(ui: Ui) -> impl IntoView {
                     .control(row_action("导入…", Msg::Import)),
             ),
         ),
+        when(
+            move || !ui.backups.with(Vec::is_empty),
+            move || {
+                group(
+                    "自动备份",
+                    muted("每天首次打开时备份，保留 7 天"),
+                    each(ui.backups, Clone::clone, |backup| {
+                        let title = if backup.before_restore {
+                            "上次恢复之前的资料".into()
+                        } else {
+                            backup.name.clone()
+                        };
+                        restorable(title, String::new(), Msg::RestoreBackup(backup.name))
+                    }),
+                )
+            },
+        ),
         group(
             "回收站",
             (),
             (
                 when(
-                    move || ui.deleted.with(Vec::is_empty),
+                    move || ui.library.with(|library| library.deleted.is_empty()),
                     || muted("当前项目没有删除的对象。").css(css! { padding: theme(space-md) 0; }),
                 ),
                 each(
-                    ui.deleted,
+                    computed(move || ui.library.with(|library| library.deleted.clone())),
                     |item| (entity_key(&item.entity), item.deleted_at.clone()),
                     |item| {
                         let kind = Kind::of(&item.entity).map(Kind::label).unwrap_or_default();

@@ -1,31 +1,131 @@
-use std::path::PathBuf;
+use std::{borrow::Cow, path::PathBuf};
 
 use ameya_core::{
-    ai::settings::AiProviderKind, domain::relation::EntityRef, services::search::SearchResult,
-    studio::ThemePreference,
+    ai::settings::AiProviderKind,
+    domain::{chapter::Resolution, object_ref::ObjectRef, relation::EntityRef},
+    services::{
+        batch::{BatchChange, BatchUndo},
+        history::ObjectEdit,
+        proposals::AcceptUndo,
+        search::SearchResult,
+        timeline::Slot,
+    },
+    studio::{ImportSource, ThemePreference},
 };
-use nana_ui::runtime::CommandPaletteEvent;
+use nana_ui::platform::WindowId;
 
-use crate::ui::{Area, Kind, Panel, SettingsPage};
+use crate::{
+    palette::Target,
+    ui::{Area, Panel, SettingsPage, Shelf},
+};
 
 #[derive(Debug, Clone)]
 pub enum Msg {
     Go(Area),
-    ShowKind(Kind),
-    ToggleKind(Kind),
+    ShowShelf(Shelf),
     ToggleSidebar,
     TogglePanel(Panel),
     ClosePanel,
 
     Open(EntityRef),
-    New(Kind),
+    New(Shelf),
     Save,
+    /// 焦点离开了一个字段。
+    Written(&'static str),
+    /// 放弃没能保存的内容。
     Revert,
+    AddPassage(&'static str),
+    ToggleDetails,
     Delete,
     RestoreObject(EntityRef),
+    /// 修改清单里选中的全部对象。
+    Batch(BatchChange),
+    UndoBatch(BatchUndo),
+    /// 在检查页处理一个问题，后一项是要做的修改。
+    Resolve(EntityRef, BatchChange),
+    /// 添加章节，或者修改已有的一章。
+    EditChapter(Option<String>),
+    CloseChapterDialog,
+    PickChapters,
+    /// 修改已有的一章时，正文为空表示不换。
+    SaveChapter(Option<ImportSource>),
+    SetChapterBody {
+        id: String,
+        body: String,
+    },
+    OpenChapter(String),
+    CloseChapter,
+    PlaceChapter {
+        id: String,
+        event: Option<String>,
+    },
+    ArrangeChapter {
+        id: String,
+        before: Option<String>,
+    },
+    DeleteChapter(String),
+    RestoreChapter(String),
+    /// 说明要发送什么，确认后才检查。
+    AskCheck(String),
+    CheckChapter {
+        provider: AiProviderKind,
+        chapter: String,
+        title: String,
+    },
+    ShowFinding(String),
+    SettleFinding {
+        id: String,
+        resolution: Resolution,
+        reason: String,
+    },
+    KeepIssue {
+        key: String,
+        reason: String,
+    },
+    UnkeepIssue(String),
+    RestoreVersion(String),
+    RestoreBackup(String),
 
-    /// 离开未保存的编辑时，对话框给出的选择。
-    Leave(LeaveChoice),
+    /// 用这个对象替换正在输入的 `@名称`。
+    InsertMention(EntityRef),
+    CreateMention,
+    /// 把这一段里已有对象的名称都改为引用。
+    LinkNames(&'static str),
+
+    OpenImport,
+    CloseImport,
+    PickDocuments,
+    ImportSettings(ImportSource),
+    /// 勾选或取消勾选待确认的内容。
+    SelectProposals {
+        ids: Vec<String>,
+        selected: bool,
+    },
+    RenameProposal {
+        id: String,
+        name: String,
+    },
+    ClassifyProposal(String, Shelf),
+    /// 补充到已有对象，或者单独新建。
+    MergeProposal(String, Option<EntityRef>),
+    DismissProposals(Vec<String>),
+    RestoreProposals(Vec<String>),
+    AcceptProposals,
+    UndoAccept(AcceptUndo),
+    /// 说明要发送什么，确认后才识别。
+    AskExtract {
+        source: String,
+        proposals: Vec<String>,
+    },
+    Extract {
+        provider: AiProviderKind,
+        source: String,
+        proposals: Vec<String>,
+    },
+
+    /// 把字段里已有的文字改为引用。
+    LinkFields(Vec<ObjectRef>),
+
     Confirm(bool),
 
     SelectProject(String),
@@ -45,9 +145,14 @@ pub enum Msg {
     RestoreRelation(String),
     AcceptSuggestion(usize),
 
-    EditTrait(bool),
-    SaveTrait,
-    DeleteTrait(String),
+    /// 填写一条变化，有编号时修改已有的。
+    EditChange(Option<String>),
+    CloseChange,
+    SaveChange,
+    DeleteChange(String),
+    UndoEdit(Box<ObjectEdit>),
+    /// 调整事件的先后。
+    Arrange(String, Slot),
 
     Ask,
     AskAbout(EntityRef),
@@ -78,29 +183,35 @@ pub enum Msg {
     ImportFrom(PathBuf),
     SetTheme(ThemePreference),
 
-    TogglePalette,
-    Palette(CommandPaletteEvent),
+    ToggleSearch,
+    /// 输入变了，补上按意思找到的结果。
+    Search(String),
+    FocusSearch,
+    Choose(Target),
     SemanticResults {
         query: String,
         results: Result<Vec<SearchResult>, String>,
     },
 
+    ToggleNote,
+    /// 写入正在记的内容，补充到已有对象或者新建。
+    Jot(Option<EntityRef>),
+    DropNote,
+    UndoNote(AcceptUndo),
+    OpenMini,
+    MiniOpened(Result<(), String>),
+    /// 提示里的操作，在提示所在的窗口里执行。
+    At(WindowId, Box<Msg>),
+
     CloseWindow,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LeaveChoice {
-    Save,
-    Discard,
-    Stay,
-}
-
 impl Msg {
-    /// 会替换当前编辑内容的操作，有未保存修改时必须先问用户。
+    /// 会替换当前编辑内容的操作，执行前先保存。
     pub fn leaves_editor(&self) -> bool {
         matches!(
             self,
-            Self::ShowKind(_)
+            Self::ShowShelf(_)
                 | Self::Open(_)
                 | Self::New(_)
                 | Self::SelectProject(_)
@@ -109,6 +220,31 @@ impl Msg {
                 | Self::UnarchiveProject(_)
                 | Self::ImportFrom(_)
                 | Self::SaveAnswer(_)
+                | Self::LinkFields(_)
+                | Self::UndoBatch(_)
+                | Self::ImportSettings(_)
+                | Self::AcceptProposals
+                | Self::UndoAccept(_)
+                | Self::Jot(_)
+                | Self::UndoNote(_)
+                | Self::Resolve(..)
+                | Self::SettleFinding { .. }
+                | Self::RestoreVersion(_)
+                | Self::RestoreBackup(_)
+                | Self::CloseWindow
+        )
+    }
+
+    /// 会换掉当前项目的操作，执行前先把记到一半的内容存进原来的项目。
+    pub fn leaves_project(&self) -> bool {
+        matches!(
+            self,
+            Self::SelectProject(_)
+                | Self::CreateSample
+                | Self::ArchiveProject
+                | Self::UnarchiveProject(_)
+                | Self::ImportFrom(_)
+                | Self::RestoreBackup(_)
                 | Self::CloseWindow
         )
     }
@@ -122,18 +258,23 @@ impl Msg {
                 "内置模板会恢复为出厂内容，自定义模板不受影响。",
                 "恢复",
             ),
-            Self::DeleteTrait(_) => ("删除成长记录", "这条特质变化会从角色成长中移除。", "删除"),
             Self::ClearProviderKey(_) => (
                 "清除密钥",
                 "密钥会从系统凭据中删除，需要重新填写才能使用。",
                 "清除",
             ),
+            Self::RestoreBackup(_) => (
+                "用备份替换现在的资料",
+                "全部项目会回到备份时的内容。现在的资料会另存一份，仍可以恢复回来。",
+                "恢复备份",
+            ),
             _ => return None,
         };
         Some(Confirmation {
             title,
-            detail,
+            detail: detail.into(),
             action,
+            danger: true,
         })
     }
 
@@ -146,17 +287,19 @@ impl Msg {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Confirmation {
     pub title: &'static str,
-    pub detail: &'static str,
+    pub detail: Cow<'static, str>,
     pub action: &'static str,
+    pub danger: bool,
 }
 
 impl Confirmation {
     pub const DISCARD_TEMPLATE: Self = Self {
         title: "放弃模板修改",
-        detail: "模板的修改还没有保存，继续后会丢失。",
+        detail: Cow::Borrowed("模板的修改还没有保存，继续后会丢失。"),
         action: "放弃修改",
+        danger: true,
     };
 }

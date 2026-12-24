@@ -6,14 +6,16 @@ use rusqlite::Connection;
 
 use crate::{
     ai::openai_compatible::ChatMessage,
-    domain::relation::{EntityRef, Relation, RelationRepository},
+    domain::relation::{EntityRef, Relation},
     services::{
         jobs::JobReference,
+        library::load_project_snapshot,
         prompts::{
             list_prompt_templates, preview_prompt_template, PromptTemplate,
             PromptTemplatePreviewRequest, PromptTemplateVariableValue,
         },
         rag::{project_documents, ProjectDocument, VectorMatch},
+        timeline::{sentence, Timeline},
     },
 };
 
@@ -40,6 +42,8 @@ pub struct ProjectContext {
 pub struct ContextQuery<'a> {
     pub text: &'a str,
     pub target: Option<&'a EntityRef>,
+    /// 只用到这个事件为止的资料；之后的事件、关系和规则都不给。
+    pub as_of: Option<&'a str>,
     /// 推演必须遵守世界规则，因此规则不参与相关度筛选。
     pub include_axioms: bool,
     pub semantic: Vec<VectorMatch>,
@@ -50,11 +54,34 @@ pub fn build_project_context(
     project_id: &str,
     query: ContextQuery<'_>,
 ) -> rusqlite::Result<ProjectContext> {
-    let documents = project_documents(connection, project_id)?;
-    let relations = RelationRepository::new(connection).list_project(project_id)?;
+    let snapshot = load_project_snapshot(connection, project_id)?;
+    let timeline = Timeline::new(&snapshot);
+    let mut documents = project_documents(connection, project_id)?;
+    let mut relations = snapshot.relations.clone();
+    relations.retain(|relation| timeline.holds(&relation.span, query.as_of));
+    if query.as_of.is_some() {
+        documents.retain(|document| match document.entity_type.as_str() {
+            "event" => timeline.has_happened(&document.entity_id, query.as_of),
+            "axiom" => snapshot
+                .axioms
+                .iter()
+                .find(|rule| rule.id == document.entity_id)
+                .is_none_or(|rule| timeline.holds(&rule.span, query.as_of)),
+            _ => true,
+        });
+    }
     let selected = select_documents(&documents, &relations, &query);
 
     let mut context = ProjectContext::default();
+    let moment = query.as_of.and_then(|id| {
+        let position = timeline.position(id)?;
+        Some(timeline.events()[position].title.clone())
+    });
+    if let Some(moment) = &moment {
+        context.text.push_str(&format!(
+            "以下资料截至事件「{moment}」，之后的事不在其中。\n\n"
+        ));
+    }
     let mut numbers = HashMap::new();
     for (document, score, source) in selected {
         let number = context.references.len() + 1;
@@ -63,11 +90,23 @@ pub fn build_project_context(
             number,
         );
         context.text.push_str(&format!(
-            "[{number}] {}「{}」\n{}\n\n",
+            "[{number}] {}「{}」\n{}\n",
             entity_type_label(&document.entity_type),
             document.title,
             truncate(&document.text, DOCUMENT_CHARS)
         ));
+        let entity = EntityRef {
+            entity_type: document.entity_type.clone(),
+            entity_id: document.entity_id.clone(),
+        };
+        for happening in timeline.changes(&entity, query.as_of) {
+            context.text.push_str(&format!(
+                "「{}」里：{}\n",
+                happening.event.title,
+                sentence(happening.change)
+            ));
+        }
+        context.text.push('\n');
         context.references.push(JobReference {
             entity_type: document.entity_type.clone(),
             entity_id: document.entity_id.clone(),

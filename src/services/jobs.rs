@@ -59,6 +59,9 @@ pub enum JobInput {
         template_id: Option<String>,
         #[serde(default)]
         target: Option<EntityRef>,
+        /// 只用到这个事件为止的资料。
+        #[serde(default)]
+        as_of: Option<String>,
     },
     Simulation {
         scenario: String,
@@ -66,6 +69,16 @@ pub enum JobInput {
         constraints: String,
     },
     EmbeddingIndex,
+    /// 识别待确认内容的类型和字段。
+    ImportExtract {
+        source: String,
+        proposals: Vec<String>,
+    },
+    /// 核对一章正文与设定。
+    ChapterCheck {
+        chapter: String,
+        title: String,
+    },
 }
 
 impl JobInput {
@@ -74,6 +87,8 @@ impl JobInput {
             Self::AgentChat { .. } => "agentChat",
             Self::Simulation { .. } => "simulation",
             Self::EmbeddingIndex => "embeddingIndex",
+            Self::ImportExtract { .. } => "importExtract",
+            Self::ChapterCheck { .. } => "chapterCheck",
         }
     }
 
@@ -82,6 +97,8 @@ impl JobInput {
             Self::AgentChat { question, .. } => question.trim().to_string(),
             Self::Simulation { scenario, .. } => scenario.trim().to_string(),
             Self::EmbeddingIndex => "重建向量索引".into(),
+            Self::ImportExtract { source, .. } => format!("识别「{source}」"),
+            Self::ChapterCheck { title, .. } => format!("检查「{title}」"),
         }
     }
 }
@@ -94,6 +111,7 @@ impl AiJob {
                 question: self.input_summary.clone(),
                 template_id: None,
                 target: None,
+                as_of: None,
             });
         }
         serde_json::from_str(&self.input_json).map_err(|error| format!("任务输入无法解析：{error}"))

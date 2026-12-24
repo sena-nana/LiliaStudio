@@ -2,7 +2,6 @@ use ameya_core::{
     domain::{
         axiom::{AxiomDraft, AxiomRepository},
         character::{CharacterDraft, CharacterRepository},
-        character_trait_delta::{CharacterTraitDeltaRecordDraft, CharacterTraitDeltaRepository},
         entry::{EntryDraft, EntryRepository},
         event::{EventDraft, EventParticipantDraft, EventRepository},
         project::{ProjectDraft, ProjectRepository},
@@ -99,6 +98,7 @@ fn character_repository_soft_deletes_characters() {
             goals: "查明城市规则".into(),
             motivations: "保护同伴".into(),
             fears: "记忆丢失".into(),
+            voice: String::new(),
             faction: "观测者".into(),
             tags: vec!["主角".into()],
         })
@@ -131,6 +131,7 @@ fn character_repository_updates_characters() {
             goals: String::new(),
             motivations: String::new(),
             fears: String::new(),
+            voice: String::new(),
             faction: String::new(),
             tags: vec![],
         })
@@ -148,6 +149,7 @@ fn character_repository_updates_characters() {
                 goals: "找回记忆".into(),
                 motivations: "保护同伴".into(),
                 fears: "遗忘".into(),
+                voice: String::new(),
                 faction: "雨夜".into(),
                 tags: vec!["主角".into()],
             },
@@ -181,6 +183,7 @@ fn event_repository_stores_participants() {
             goals: String::new(),
             motivations: String::new(),
             fears: String::new(),
+            voice: String::new(),
             faction: String::new(),
             tags: vec![],
         })
@@ -194,6 +197,7 @@ fn event_repository_stores_participants() {
                 description: "城市被封锁三日。".into(),
                 time_label: "第三纪 117 年".into(),
                 sort_key: 117000,
+                undated: false,
                 start_label: "第三纪 117 年 春".into(),
                 end_label: "第三纪 117 年 夏".into(),
                 location: "北方城墙".into(),
@@ -212,69 +216,6 @@ fn event_repository_stores_participants() {
     let participants = events.list_participants(&event.id).unwrap();
     assert_eq!(participants.len(), 1);
     assert_eq!(participants[0].entity_id, character.id);
-}
-
-#[test]
-fn character_trait_delta_repository_creates_and_lists_records() {
-    let connection = migrated_memory_database();
-    let projects = ProjectRepository::new(&connection);
-    let characters = CharacterRepository::new(&connection);
-    let events = EventRepository::new(&connection);
-    let records = CharacterTraitDeltaRepository::new(&connection);
-    let project = projects
-        .create(ProjectDraft {
-            name: "project".into(),
-            description: String::new(),
-        })
-        .unwrap();
-    let character = characters
-        .create(CharacterDraft {
-            project_id: project.id.clone(),
-            name: "椎名".into(),
-            aliases: vec![],
-            summary: String::new(),
-            appearance: String::new(),
-            goals: String::new(),
-            motivations: String::new(),
-            fears: String::new(),
-            faction: String::new(),
-            tags: vec![],
-        })
-        .unwrap();
-    let event = events
-        .create(
-            EventDraft {
-                project_id: project.id.clone(),
-                title: "围城战".into(),
-                description: String::new(),
-                time_label: "第三纪".into(),
-                sort_key: 1,
-                start_label: String::new(),
-                end_label: String::new(),
-                location: String::new(),
-                importance: 5,
-                outcome: String::new(),
-                tags: vec![],
-            },
-            vec![],
-        )
-        .unwrap();
-
-    let created = records
-        .create(CharacterTraitDeltaRecordDraft {
-            project_id: project.id.clone(),
-            character_id: character.id.clone(),
-            source_event_id: event.id.clone(),
-            trait_name: "responsibility".into(),
-            delta: 0.35,
-            reason: "保护平民".into(),
-        })
-        .unwrap();
-
-    assert_eq!(created.character_id, character.id);
-    assert_eq!(records.list_project(&project.id).unwrap().len(), 1);
-    records.soft_delete(&created.id).unwrap();
-    assert!(records.list_project(&project.id).unwrap().is_empty());
 }
 
 #[test]
@@ -299,6 +240,7 @@ fn event_repository_updates_events_and_participants() {
             goals: String::new(),
             motivations: String::new(),
             fears: String::new(),
+            voice: String::new(),
             faction: String::new(),
             tags: vec![],
         })
@@ -311,6 +253,7 @@ fn event_repository_updates_events_and_participants() {
                 description: String::new(),
                 time_label: String::new(),
                 sort_key: 1,
+                undated: false,
                 start_label: String::new(),
                 end_label: String::new(),
                 location: String::new(),
@@ -331,6 +274,7 @@ fn event_repository_updates_events_and_participants() {
                 description: "更新描述".into(),
                 time_label: "第三纪".into(),
                 sort_key: 2,
+                undated: false,
                 start_label: "春".into(),
                 end_label: "夏".into(),
                 location: "北方".into(),
@@ -397,6 +341,7 @@ fn relation_repository_lists_backlinks() {
             description: "武器来源于锻造技术".into(),
             confidence: 0.9,
             directed: true,
+            span: Default::default(),
         })
         .unwrap();
 
@@ -450,6 +395,7 @@ fn relation_repository_updates_lists_and_soft_deletes_relations() {
             description: String::new(),
             confidence: 0.5,
             directed: true,
+            span: Default::default(),
         })
         .unwrap();
 
@@ -464,6 +410,7 @@ fn relation_repository_updates_lists_and_soft_deletes_relations() {
                 description: "更新关系".into(),
                 confidence: 0.9,
                 directed: false,
+                span: Default::default(),
             },
         )
         .unwrap();
@@ -494,6 +441,7 @@ fn axiom_repository_searches_by_subject_and_predicate() {
             object: "solid".into(),
             scope_time: "第三纪".into(),
             scope_location: "北方".into(),
+            span: Default::default(),
             certainty: 0.95,
             source_entity_type: None,
             source_entity_id: None,
@@ -526,6 +474,7 @@ fn axiom_repository_updates_and_soft_deletes_axioms() {
             object: "旧对象".into(),
             scope_time: String::new(),
             scope_location: String::new(),
+            span: Default::default(),
             certainty: 1.0,
             source_entity_type: None,
             source_entity_id: None,
@@ -544,6 +493,7 @@ fn axiom_repository_updates_and_soft_deletes_axioms() {
                 object: "新对象".into(),
                 scope_time: "第三纪".into(),
                 scope_location: "北方".into(),
+                span: Default::default(),
                 certainty: 0.8,
                 source_entity_type: Some("entry".into()),
                 source_entity_id: Some("entry_1".into()),

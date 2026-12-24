@@ -1,23 +1,23 @@
 use std::sync::Arc;
 
+use ameya_core::studio::ImportSource;
 use nana_ui::{
     css,
     runtime::{
-        view::{button, column, text_input, widget, EntityRef, IntoView, StorePath},
-        Activate, ConfirmDialog, Dialog, DialogToggled, LengthSpec, OverlayHost, PositionSpec,
-        TextSubmitted,
+        view::{button, column, text_input, widget, IntoView, StorePath},
+        Activate, ConfirmDialog, ConfirmIntent, Dialog, DialogToggled, LengthSpec, OverlayHost,
+        PositionSpec, TextSubmitted,
     },
     ButtonKind,
 };
 
-use super::{action, area_field, buttons, field, muted, primary, Msg};
+use super::{action, area_field, buttons, field, long_input, muted, primary, Msg};
 use crate::{
     forms::ProjectFormStoreFields,
-    message::LeaveChoice,
     ui::{send, Ui},
 };
 
-pub fn layer(ui: Ui, host: EntityRef<OverlayHost>) -> impl IntoView {
+pub fn layer(ui: Ui) -> impl IntoView {
     let mut overlay = OverlayHost::new();
     let layout = Arc::make_mut(&mut overlay.style.layout);
     layout.position = PositionSpec::Fixed;
@@ -25,9 +25,14 @@ pub fn layer(ui: Ui, host: EntityRef<OverlayHost>) -> impl IntoView {
     layout.offset_top = Some(LengthSpec::Px(0.0));
     layout.width = Some(LengthSpec::Percent(100.0));
     layout.height = Some(LengthSpec::Percent(100.0));
-    widget(overlay)
-        .entity_ref(host)
-        .children((project(ui), leaving(ui), confirming(ui)))
+    widget(overlay).children((
+        super::search::dialog(ui),
+        super::note::dialog(ui),
+        project(ui),
+        import(ui),
+        super::chapters::dialog(ui),
+        confirming(ui),
+    ))
 }
 
 fn project(ui: Ui) -> impl IntoView {
@@ -71,28 +76,39 @@ fn project(ui: Ui) -> impl IntoView {
         )))
 }
 
-fn leaving(ui: Ui) -> impl IntoView {
-    widget(Dialog::new("有未保存的修改"))
-        .open(ui.leaving)
+fn import(ui: Ui) -> impl IntoView {
+    widget(Dialog::new("导入设定"))
+        .open(ui.import_dialog)
         .on_cx(|_, event: &DialogToggled, cx| {
             if !event.open {
-                cx.dispatch_program_all(Msg::Leave(LeaveChoice::Stay));
+                cx.dispatch_program_all(Msg::CloseImport);
             }
         })
-        .body(column().css(css! { width: 100%; }).children(muted(move || {
-            let title = ui.editing_title();
-            let title = title.trim();
-            if title.is_empty() {
-                "当前内容还没有保存，离开后会丢失。".into()
-            } else {
-                format!("「{title}」的修改还没有保存，离开后会丢失。")
-            }
-        })))
-        .footer(buttons().children((
-            action("取消", Msg::Leave(LeaveChoice::Stay)),
-            action("放弃修改", Msg::Leave(LeaveChoice::Discard)),
-            primary("保存并继续", Msg::Leave(LeaveChoice::Save)),
-        )))
+        .body(
+            column()
+                .css(css! { gap: theme(space-xl); width: 100%; })
+                .children((
+                    long_input(
+                        "旧设定",
+                        "粘贴旧设定，或者选择 Markdown、文本、Word 文件",
+                        8,
+                        ui.import_text,
+                    ),
+                    muted("按标题拆成条目，由你确认后才加入资料。"),
+                )),
+        )
+        .footer(
+            buttons().children((
+                action("选择文件…", Msg::PickDocuments),
+                button("导入")
+                    .kind(ButtonKind::Primary)
+                    .disabled(move || ui.import_text.with(|text| text.trim().is_empty()))
+                    .on_cx(move |_, _: &Activate, cx| {
+                        let text = ui.import_text.get_untracked();
+                        cx.dispatch_program_all(Msg::ImportSettings(ImportSource::Text(text)));
+                    }),
+            )),
+        )
 }
 
 fn confirming(ui: Ui) -> impl IntoView {
@@ -100,7 +116,7 @@ fn confirming(ui: Ui) -> impl IntoView {
         .bind(move |dialog| {
             if let Some(confirmation) = ui.confirmation.get() {
                 dialog.title = confirmation.title.into();
-                dialog.message = confirmation.detail.into();
+                dialog.message = confirmation.detail.into_owned().into();
             }
         })
         .open(ui.confirming)
@@ -109,14 +125,25 @@ fn confirming(ui: Ui) -> impl IntoView {
                 cx.dispatch_program_all(Msg::Confirm(false));
             }
         })
-        .cancel(action("取消", Msg::Confirm(false)))
+        // 弹窗把选择发给自己，两个按钮收不到点击。
+        .on_cx(|_, intent: &ConfirmIntent, cx| {
+            let accepted = matches!(intent, ConfirmIntent::Confirm { .. });
+            cx.dispatch_program_all(Msg::Confirm(accepted));
+        })
+        .cancel(button("取消"))
         .confirm(
             button(move || {
                 ui.confirmation
                     .get()
                     .map_or_else(String::new, |confirmation| confirmation.action.into())
             })
-            .kind(ButtonKind::Danger)
-            .on_cx(send::<_, Activate>(Msg::Confirm(true))),
+            .bind(move |button| {
+                let danger = ui.confirmation.get().is_none_or(|asked| asked.danger);
+                button.kind = if danger {
+                    ButtonKind::Danger
+                } else {
+                    ButtonKind::Primary
+                };
+            }),
         )
 }

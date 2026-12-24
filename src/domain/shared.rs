@@ -7,7 +7,11 @@ pub fn new_id(prefix: &str) -> String {
 }
 
 pub fn now() -> String {
-    OffsetDateTime::now_utc()
+    timestamp(OffsetDateTime::now_utc())
+}
+
+pub fn timestamp(moment: OffsetDateTime) -> String {
+    moment
         .format(&time::format_description::well_known::Rfc3339)
         .expect("RFC3339 formatting should not fail")
 }

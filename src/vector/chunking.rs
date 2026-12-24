@@ -60,7 +60,7 @@ pub fn estimate_tokens(text: &str) -> usize {
     }
 }
 
-fn stable_hash(text: &str) -> u64 {
+pub(crate) fn stable_hash(text: &str) -> u64 {
     let mut hash = 0xcbf29ce484222325u64;
     for byte in text.as_bytes() {
         hash ^= *byte as u64;

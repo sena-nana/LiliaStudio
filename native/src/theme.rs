@@ -9,7 +9,7 @@ use nana_ui::{
         AccentRamp, ButtonVariantDraft, ElevationRole, FieldChromeDraft, InputRecipeDraft,
         RadiusTier, ScrollbarMetrics, ScrollbarRecipeDraft, SemanticColor, SemanticColorMix,
         SemanticPalette, ShadowToken, ShapeRecipe, ThemeId, ThemeMetrics, ThemeTokens, ToastGlyphs,
-        ToastIndicator, ToastRecipeDraft,
+        ToastIndicator, ToastRecipeDraft, TypographyTokens,
     },
     ButtonKind, CompiledTheme, ThemeAppearance,
 };
@@ -60,6 +60,24 @@ fn metrics() -> ThemeMetrics {
             ..base.scrollbar
         },
         ..base
+    }
+}
+
+/// 阅读用三档：`Heading` 是正文，`CardTitle` 是列表说明，`Display` 是对象名称。
+/// 其余是界面文字，除标题栏外不小于 14。
+pub fn typography() -> TypographyTokens {
+    TypographyTokens {
+        hint: 12.0,
+        meta: 14.0,
+        body: 14.0,
+        section: 15.0,
+        card_title: 15.0,
+        heading: 16.0,
+        title: 24.0,
+        display: 28.0,
+        line: 20.0,
+        line_tall: 24.0,
+        ..TypographyTokens::DEFAULT
     }
 }
 
@@ -116,7 +134,7 @@ fn light_palette(accent: AccentRamp) -> SemanticPalette {
         accent_text: accent.text,
         focus_surface: accent.focus,
         focus_border: SemanticColor::rgb8(148, 142, 132),
-        focus_text: SemanticColor::rgb8(255, 255, 255),
+        focus_text: SemanticColor::rgb8(31, 30, 27),
         highlight: accent.base,
         highlight_hover: SemanticColor::rgb8(25, 97, 83),
         highlight_pressed: accent.strong,
@@ -182,6 +200,7 @@ fn compile(appearance: ThemeAppearance) -> Arc<CompiledTheme> {
         .with_id(ThemeId::new(id))
         .with_shape(SHAPE);
     theme.tokens.foundation.accent = accent;
+    theme.typography = typography();
     theme.components.button = theme
         .components
         .button

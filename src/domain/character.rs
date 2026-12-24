@@ -15,6 +15,9 @@ pub struct Character {
     pub goals: String,
     pub motivations: String,
     pub fears: String,
+    /// 语气。
+    #[serde(default)]
+    pub voice: String,
     pub faction: String,
     pub tags: Vec<String>,
     pub created_at: String,
@@ -33,6 +36,9 @@ pub struct CharacterDraft {
     pub goals: String,
     pub motivations: String,
     pub fears: String,
+    /// 语气。
+    #[serde(default)]
+    pub voice: String,
     pub faction: String,
     pub tags: Vec<String>,
 }
@@ -54,8 +60,8 @@ impl<'a> CharacterRepository<'a> {
         self.connection.execute(
             "INSERT INTO characters
              (id, project_id, name, aliases_json, summary, appearance, goals, motivations,
-              fears, faction, tags_json, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+              fears, voice, faction, tags_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
             params![
                 id,
                 draft.project_id,
@@ -66,6 +72,7 @@ impl<'a> CharacterRepository<'a> {
                 draft.goals,
                 draft.motivations,
                 draft.fears,
+                draft.voice,
                 draft.faction,
                 tags,
                 timestamp
@@ -81,8 +88,8 @@ impl<'a> CharacterRepository<'a> {
         self.connection.execute(
             "UPDATE characters
              SET name = ?2, aliases_json = ?3, summary = ?4, appearance = ?5,
-                 goals = ?6, motivations = ?7, fears = ?8, faction = ?9,
-                 tags_json = ?10, updated_at = ?11
+                 goals = ?6, motivations = ?7, fears = ?8, voice = ?9, faction = ?10,
+                 tags_json = ?11, updated_at = ?12
              WHERE id = ?1",
             params![
                 id,
@@ -93,6 +100,7 @@ impl<'a> CharacterRepository<'a> {
                 draft.goals,
                 draft.motivations,
                 draft.fears,
+                draft.voice,
                 draft.faction,
                 tags,
                 now()
@@ -115,7 +123,7 @@ impl<'a> CharacterRepository<'a> {
         self.connection
             .query_row(
                 "SELECT id, project_id, name, aliases_json, summary, appearance, goals,
-                        motivations, fears, faction, tags_json, created_at, updated_at, deleted_at
+                        motivations, fears, faction, tags_json, created_at, updated_at, deleted_at, voice
                  FROM characters WHERE id = ?1",
                 params![id],
                 map_character,
@@ -126,7 +134,7 @@ impl<'a> CharacterRepository<'a> {
     pub fn list_active(&self, project_id: &str) -> rusqlite::Result<Vec<Character>> {
         let mut statement = self.connection.prepare(
             "SELECT id, project_id, name, aliases_json, summary, appearance, goals,
-                    motivations, fears, faction, tags_json, created_at, updated_at, deleted_at
+                    motivations, fears, faction, tags_json, created_at, updated_at, deleted_at, voice
              FROM characters
              WHERE project_id = ?1 AND deleted_at IS NULL
              ORDER BY updated_at DESC",
@@ -157,6 +165,7 @@ fn map_character(row: &rusqlite::Row<'_>) -> rusqlite::Result<Character> {
         goals: row.get(6)?,
         motivations: row.get(7)?,
         fears: row.get(8)?,
+        voice: row.get(14)?,
         faction: row.get(9)?,
         tags: decode_json(row.get(10)?, 10)?,
         created_at: row.get(11)?,

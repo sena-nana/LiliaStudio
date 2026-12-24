@@ -64,6 +64,7 @@ fn relation_neighborhood_includes_forward_and_reverse_edges() {
             description: String::new(),
             confidence: 0.9,
             directed: true,
+            span: Default::default(),
         })
         .unwrap();
     relations
@@ -75,6 +76,7 @@ fn relation_neighborhood_includes_forward_and_reverse_edges() {
             description: String::new(),
             confidence: 0.8,
             directed: true,
+            span: Default::default(),
         })
         .unwrap();
 
@@ -116,6 +118,7 @@ fn relation_suggestions_skip_objects_already_linked_through_an_event() {
             goals: String::new(),
             motivations: String::new(),
             fears: String::new(),
+            voice: String::new(),
             faction: "观测者".into(),
             tags: vec![],
         })
@@ -128,6 +131,7 @@ fn relation_suggestions_skip_objects_already_linked_through_an_event() {
                 description: "守住 潮汐城 北门".into(),
                 time_label: "冬季".into(),
                 sort_key: 1,
+                undated: false,
                 start_label: String::new(),
                 end_label: String::new(),
                 location: String::new(),
@@ -185,6 +189,7 @@ fn relation_suggestions_include_axiom_source_without_embeddings() {
             object: "满月稳定".into(),
             scope_time: String::new(),
             scope_location: String::new(),
+            span: Default::default(),
             certainty: 0.9,
             source_entity_type: Some("entry".into()),
             source_entity_id: Some(entry.id.clone()),

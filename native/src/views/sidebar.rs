@@ -1,4 +1,4 @@
-//! 侧栏：项目、四个跨资料的视角、资料树；进入设置后整体换成设置目录。
+//! 侧栏：项目、四个跨资料的视角、各类资料；进入设置后整体换成设置目录。
 
 use std::sync::Arc;
 
@@ -7,22 +7,18 @@ use nana_ui::{
     css, icons_tabler as tabler,
     runtime::{
         view::{
-            action_menu_item, column, computed, divider, dynamic, each, each_virtual, icon, row,
-            when, widget, AnyView, IntoView, SidebarFrameElExt, SidebarRowSlotsElExt,
+            action_menu_item, column, computed, divider, dynamic, each, icon, row, when, widget,
+            IntoView, SidebarFrameElExt, SidebarRowSlotsElExt,
         },
-        ActionMenu, Activate, Icons, LengthSpec, NodeStyle, RowToolsRest, SemanticColorRole,
-        SidebarFrame, SidebarRow, SidebarRowIcon, SidebarRowState, SidebarRowTone, Text,
+        ActionMenu, Activate, Icons, LengthSpec, NodeStyle, SemanticColorRole, SidebarFrame,
+        SidebarRow, SidebarRowIcon, SidebarRowState, SidebarRowTone, Text,
     },
-    shell::{sidebar_row_tool_button, SettingsBack, SettingsSidebar, SettingsTabSelected},
-    theme::{SpacingStep, TypeRole},
+    shell::{SettingsBack, SettingsSidebar, SettingsTabSelected},
+    theme::{space, TypeRole},
 };
 
 use super::{muted, settings, Msg};
-use crate::ui::{objects, send, Area, Kind, Selection, SettingsPage, Ui};
-use ameya_core::domain::relation::EntityRef;
-
-/// 资料行的估算高度，实际高度由布局测量。
-const ROW_HEIGHT: f32 = 30.0;
+use crate::ui::{send, Area, SettingsPage, Shelf, Ui};
 
 pub fn sidebar(ui: Ui) -> impl IntoView {
     let in_settings = computed(move || ui.area.get() == Area::Settings);
@@ -111,6 +107,7 @@ fn project_menu(ui: Ui) -> impl IntoView {
             action_menu_item("归档当前项目")
                 .disabled(move || !has_project())
                 .on_cx(send::<_, Activate>(Msg::ArchiveProject)),
+            action_menu_item("导入设定…").on_cx(send::<_, Activate>(Msg::OpenImport)),
             action_menu_item("导入项目…").on_cx(send::<_, Activate>(Msg::Import)),
         ))
 }
@@ -122,7 +119,11 @@ fn lenses(ui: Ui) -> impl IntoView {
             widget(SidebarRow::new("搜索与命令").keep_tools(true))
                 .leading(widget(SidebarRowIcon::new(tabler::SEARCH)))
                 .tools(muted("Ctrl K"))
-                .on_cx(send::<_, Activate>(Msg::TogglePalette)),
+                .on_cx(send::<_, Activate>(Msg::ToggleSearch)),
+            widget(SidebarRow::new("记一笔").keep_tools(true))
+                .leading(widget(SidebarRowIcon::new(tabler::PENCIL)))
+                .tools(muted("Ctrl N"))
+                .on_cx(send::<_, Activate>(Msg::ToggleNote)),
             Area::LENSES
                 .map(|area| {
                     area_row(ui, area, move || match area {
@@ -161,7 +162,7 @@ fn area_row(
         .on_cx(send::<_, Activate>(Msg::Go(area)))
 }
 
-fn active(active: bool) -> SidebarRowState {
+pub fn active(active: bool) -> SidebarRowState {
     if active {
         SidebarRowState::Active
     } else {
@@ -169,107 +170,27 @@ fn active(active: bool) -> SidebarRowState {
     }
 }
 
-// ---- 资料树 ----
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum Leaf {
-    Folder(Kind),
-    Object(EntityRef, String),
-    Empty(Kind),
-}
+// ---- 资料 ----
 
 fn library(ui: Ui) -> impl IntoView {
-    let rows =
-        computed(move || {
-            if ui.project_id.with(Option::is_none) {
-                return Vec::new();
-            }
-            let collapsed = ui.collapsed.get();
-            let objects = ui.library.with(objects);
-            Kind::ALL
-                .into_iter()
-                .flat_map(|kind| {
-                    let mut rows = vec![Leaf::Folder(kind)];
-                    if !collapsed.contains(&kind) {
-                        rows.extend(objects.iter().filter(|object| object.kind == kind).map(
-                            |object| Leaf::Object(object.entity.clone(), object.title.clone()),
-                        ));
-                        if rows.len() == 1 {
-                            rows.push(Leaf::Empty(kind));
-                        }
-                    }
-                    rows
-                })
-                .collect::<Vec<_>>()
-        });
-    each_virtual(rows, Leaf::clone, ROW_HEIGHT, move |leaf| match leaf {
-        Leaf::Folder(kind) => folder(ui, kind),
-        Leaf::Object(entity, title) => object(ui, entity, title),
-        Leaf::Empty(kind) => row()
-            .css(css! { padding: theme(space-xs) 0 theme(space-xs) theme(space-page); })
-            .children(muted(format!("还没有{}", kind.label())))
-            .into_any(),
+    let shelves = computed(move || {
+        if ui.project_id.with(Option::is_none) {
+            Vec::new()
+        } else {
+            ui.library.with(Shelf::all)
+        }
+    });
+    each(shelves, Shelf::clone, move |shelf| {
+        let current = shelf.clone();
+        widget(SidebarRow::new(shelf.label()))
+            .bind(move |row| {
+                row.state = active(
+                    ui.area.get() == Area::Library && ui.shelf.with(|open| *open == current),
+                );
+            })
+            .on_cx(send::<_, Activate>(Msg::ShowShelf(shelf)))
     })
-    .within_nearest_scroll()
-    .measured()
-    .gap_step(SpacingStep::Xxs)
-}
-
-fn folder(ui: Ui, kind: Kind) -> AnyView {
-    let count = move || {
-        ui.library.with(|library| match kind {
-            Kind::Entry => library.entries.len(),
-            Kind::Character => library.characters.len(),
-            Kind::Event => library.events.len(),
-            Kind::Axiom => library.axioms.len(),
-        })
-    };
-    let closed = computed(move || ui.collapsed.with(|kinds| kinds.contains(&kind)));
-    let chevron = widget(sidebar_row_tool_button(Icons::ChevronDown, "收起"))
-        .bind(move |button| {
-            let (icon, verb) = if closed.get() {
-                (Icons::ChevronRight, "展开")
-            } else {
-                (Icons::ChevronDown, "收起")
-            };
-            button.icon = icon;
-            button.label = Arc::from(format!("{verb}{}", kind.label()));
-        })
-        .on_cx(send::<_, Activate>(Msg::ToggleKind(kind)));
-    let create = format!("新建{}", kind.label());
-    widget(SidebarRow::new(kind.label()).tools_rest(RowToolsRest::Yield))
-        .leading(chevron)
-        .trailing(muted(move || count().to_string()))
-        .tools(
-            widget(sidebar_row_tool_button(Icons::Add, create))
-                .on_cx(send::<_, Activate>(Msg::New(kind))),
-        )
-        .bind(move |row| {
-            row.state = active(
-                ui.area.get() == Area::Library
-                    && ui.kind.get() == kind
-                    && ui
-                        .selection
-                        .with(|selection| !matches!(selection, Some(Selection::Existing(_)))),
-            );
-        })
-        .on_cx(send::<_, Activate>(Msg::ShowKind(kind)))
-        .into_any()
-}
-
-fn object(ui: Ui, entity: EntityRef, title: String) -> AnyView {
-    let current = entity.clone();
-    widget(SidebarRow::new(title).depth(1))
-        .bind(move |row| {
-            row.state = active(
-                ui.area.get() == Area::Library
-                    && ui.selection.with(|selection| {
-                        selection.as_ref().and_then(Selection::entity) == Some(&current)
-                    }),
-            );
-        })
-        .on_cx(send::<_, Activate>(Msg::Open(entity)))
-        .into_any()
+    .gap(space::XXS)
 }
 
 // ---- 设置目录 ----

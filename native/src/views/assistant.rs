@@ -18,17 +18,18 @@ use nana_ui::{
         ScrollAxes, ScrollView, SearchDropdownEvent, SelectOption, SemanticColorRole, StatusTone,
         TextArea, TextSubmitted,
     },
-    theme::space,
+    theme::{space, TypeRole},
     ButtonKind,
 };
 
 use super::{
     action, body, buttons, captioned, dock, fact, group, list_row, muted, object_picker,
     page_column, page_title, passage, picker, primary, quiet, raised, row_action, section, time,
-    title, Msg,
+    title, Msg, READING_LINE,
 };
-use crate::ui::{
-    job_status, job_type, parse_entity, send, title_of, AssistantTab, SettingsPage, Ui,
+use crate::{
+    theme::typography,
+    ui::{job_status, job_type, parse_entity, send, title_of, AssistantTab, SettingsPage, Ui},
 };
 
 pub fn page(ui: Ui) -> impl IntoView {
@@ -216,12 +217,16 @@ fn composer(ui: Ui, scoped: bool) -> impl IntoView {
     let card = raised((
         input,
         row()
-            .css(css! { gap: theme(space-xs); align-items: center; width: 100%; })
+            .css(css! { gap: theme(space-xs); align-items: flex-end; width: 100%; })
             .children((
-                about,
-                picker("提示词模板", tabler::TEMPLATE, templates, ui.template_id),
-                service,
-                column().css(css! { flex-grow: 1; }),
+                row()
+                    .css(css! { gap: theme(space-xs); align-items: center; flex-wrap: wrap; flex-grow: 1; flex-shrink: 1; flex-basis: 0; min-width: 0; })
+                    .children((
+                        about,
+                        super::as_of(ui),
+                        picker("提示词模板", tabler::TEMPLATE, templates, ui.template_id),
+                        service,
+                    )),
                 widget(
                     IconButton::new(tabler::ARROW_UP, "发送")
                         .round(true)
@@ -313,7 +318,7 @@ fn outcome(job: AiJob) -> AnyView {
         )
         .children(references)
     });
-    let tools = (job.job_type != "embeddingIndex").then(|| {
+    let tools = matches!(job.job_type.as_str(), "agentChat" | "simulation").then(|| {
         row()
             .css(css! { gap: theme(space-xs); align-items: center; })
             .children((
@@ -331,7 +336,8 @@ fn outcome(job: AiJob) -> AnyView {
 fn markdown(source: &str) -> NativeMarkdown {
     let mut view = NativeMarkdown::from_source(source);
     Arc::make_mut(&mut view.style.layout).width = Some(LengthSpec::Fill);
-    view
+    view.text_size(typography().size(TypeRole::Heading))
+        .line_height(READING_LINE)
 }
 
 // ---- 推演 ----

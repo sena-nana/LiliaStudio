@@ -12,13 +12,17 @@ use ameya_core::{
             CODEX_COMMAND_TEMPLATE,
         },
     },
-    domain::{event::EventParticipantDraft, relation::EntityRef},
+    domain::{
+        chapter::Resolution, character::CharacterDraft, event::EventParticipantDraft,
+        relation::EntityRef,
+    },
     services::{
         audit::{actionable_count, audit_snapshot, AuditSeverity},
+        chapters::{ChapterReview, ChapterState},
         jobs::JobInput,
         prompts::PromptTemplateDraft,
     },
-    studio::{Preferences, Studio, ThemePreference},
+    studio::{ImportSource, Preferences, Studio, ThemePreference},
 };
 
 type ChatHandler = Box<dyn Fn(&str, &dyn Fn() -> bool) -> Result<String, String> + Send + Sync>;
@@ -134,6 +138,7 @@ fn question(text: &str) -> JobInput {
         question: text.into(),
         template_id: None,
         target: None,
+        as_of: None,
     }
 }
 
@@ -191,6 +196,7 @@ fn chat_job_fills_selected_template_and_target() {
                     entity_type: "character".into(),
                     entity_id: sela.id.clone(),
                 }),
+                as_of: None,
             },
         )
         .unwrap();
@@ -201,6 +207,48 @@ fn chat_job_fills_selected_template_and_target() {
     assert!(prompt.contains("角色或目标：塞拉"));
     assert!(prompt.contains("分析问题：立场会动摇吗"));
     assert!(!prompt.contains("{{"));
+}
+
+#[test]
+fn a_question_about_an_earlier_time_leaves_out_what_happens_later() {
+    let fixture = fixture(FakeGateway::new(|_, _| Ok("她还在城墙。".into())));
+    let studio = &fixture.studio;
+    let snapshot = studio.snapshot(&fixture.project_id).unwrap();
+    let erin = &snapshot
+        .characters
+        .iter()
+        .find(|item| item.name == "艾琳")
+        .unwrap()
+        .id;
+    let theft = &snapshot
+        .events
+        .iter()
+        .find(|item| item.title == "矿脉失窃")
+        .unwrap()
+        .id;
+    for as_of in [Some(theft.clone()), None] {
+        let job = studio
+            .submit_job(
+                &fixture.project_id,
+                AiProviderKind::ClaudeCli,
+                JobInput::AgentChat {
+                    question: "艾琳现在在哪里？".into(),
+                    template_id: None,
+                    target: Some(EntityRef {
+                        entity_type: "character".into(),
+                        entity_id: erin.clone(),
+                    }),
+                    as_of,
+                },
+            )
+            .unwrap();
+        studio.run_job(&job.id).unwrap();
+    }
+    let prompts = fixture.gateway.prompts.lock().unwrap();
+    assert!(prompts[0].contains("代理指挥"));
+    assert!(!prompts[0].contains("去了银港"));
+    assert!(!prompts[0].contains("饥荒之夜"));
+    assert!(prompts[1].contains("去了银港"));
 }
 
 #[test]
@@ -382,9 +430,12 @@ fn audit_reports_conflicts_dangling_links_and_hints() {
     };
     studio.delete_object(&ron).unwrap();
     let issues = audit_snapshot(&studio.snapshot(&fixture.project_id).unwrap());
-    let titles: Vec<_> = issues.iter().map(|issue| issue.title.as_str()).collect();
-    assert!(titles.contains(&"关系指向已删除的对象"));
-    assert!(titles.contains(&"事件参与者已删除"));
+    // 一个对象不管有几处用到，都只算一个问题。
+    assert_eq!(actionable_count(&issues), 2);
+    let deleted = &issues[1];
+    assert_eq!(deleted.title, "「罗恩」已经删除，还有地方用到");
+    assert!(deleted.detail.contains("「矿脉失窃」的参与者"));
+    assert!(deleted.detail.contains("「艾琳」的关系“师徒”"));
 
     let deleted = studio.deleted_objects(&fixture.project_id).unwrap();
     assert_eq!(deleted[0].title, "罗恩");
@@ -394,7 +445,7 @@ fn audit_reports_conflicts_dangling_links_and_hints() {
 }
 
 #[test]
-fn archive_file_round_trips_participants_and_growth() {
+fn archive_file_round_trips_participants_and_changes() {
     let fixture = fixture(FakeGateway::new(|_, _| Ok(String::new())));
     let studio = &fixture.studio;
     let path = fixture.dir.path().join("export.json");
@@ -406,7 +457,7 @@ fn archive_file_round_trips_participants_and_growth() {
     let copy = studio.snapshot(&imported.id).unwrap();
     assert_eq!(imported.name, "北境纪事 副本");
     assert_eq!(copy.participants.len(), original.participants.len());
-    assert_eq!(copy.growth.records.len(), original.growth.records.len());
+    assert_eq!(copy.changes.len(), original.changes.len());
     assert_eq!(copy.relations.len(), original.relations.len());
     assert_eq!(
         actionable_count(&audit_snapshot(&copy)),
@@ -425,10 +476,21 @@ fn archive_import_accepts_version_two_and_rolls_back_on_failure() {
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let object = archive.as_object_mut().unwrap();
     object.remove("participants");
-    object.remove("traitDeltas");
+    object.remove("changes");
+    let ids = ["characters", "events"].map(|list| object[list][0]["id"].clone());
+    object.insert(
+        "traitDeltas".into(),
+        serde_json::json!([{
+            "characterId": ids[0], "sourceEventId": ids[1],
+            "traitName": "责任感", "delta": 0.3, "reason": "独自承担追责。"
+        }]),
+    );
     object.insert("version".into(), 2.into());
     std::fs::write(&path, archive.to_string()).unwrap();
-    studio.import_project(&path).unwrap();
+    let imported = studio.import_project(&path).unwrap();
+    let changes = studio.snapshot(&imported.id).unwrap().changes;
+    assert_eq!(changes[0].key, "责任感");
+    assert_eq!(changes[0].note, "独自承担追责，原数值 +0.3");
     let project_count = studio.projects().unwrap().len();
 
     archive["version"] = 99.into();
@@ -463,6 +525,7 @@ fn saving_an_event_keeps_its_participants() {
         description: event.description,
         time_label: event.time_label,
         sort_key: event.sort_key,
+        undated: false,
         start_label: event.start_label,
         end_label: event.end_label,
         location: event.location,
@@ -472,7 +535,7 @@ fn saving_an_event_keeps_its_participants() {
     };
     assert_eq!(
         studio
-            .save_event(Some(&event.id), draft.clone(), participants.clone())
+            .save_event(Some(&event.id), draft.clone(), participants.clone(), &[])
             .unwrap_err(),
         "请填写标题"
     );
@@ -481,7 +544,7 @@ fn saving_an_event_keeps_its_participants() {
         ..draft
     };
     studio
-        .save_event(Some(&event.id), draft, participants)
+        .save_event(Some(&event.id), draft, participants, &[])
         .unwrap();
     let after = studio.snapshot(&fixture.project_id).unwrap();
     assert_eq!(after.participants.len(), snapshot.participants.len());
@@ -534,6 +597,10 @@ fn preferences_and_archived_projects_round_trip() {
     let preferences = Preferences {
         theme: ThemePreference::Dark,
         last_project_id: Some(fixture.project_id.clone()),
+        recent: vec![EntityRef {
+            entity_type: "character".into(),
+            entity_id: "c1".into(),
+        }],
     };
     studio.save_preferences(&preferences).unwrap();
     assert_eq!(studio.preferences(), preferences);
@@ -543,4 +610,238 @@ fn preferences_and_archived_projects_round_trip() {
     assert_eq!(studio.archived_projects().unwrap().len(), 1);
     studio.unarchive_project(&fixture.project_id).unwrap();
     assert_eq!(studio.projects().unwrap().len(), 1);
+}
+
+// ---- 章节 ----
+
+/// 从提示词里找到这条资料的编号，照要求的格式写出一处矛盾。
+fn conflict(prompt: &str, quote: &str, title: &str, basis: &str) -> String {
+    let source = prompt
+        .lines()
+        .find(|line| line.starts_with('[') && line.ends_with(&format!("] {title}")))
+        .and_then(|line| line[1..].split(']').next())
+        .unwrap_or("0");
+    format!(
+        r#"{{"kind":"conflict","quote":"{quote}","note":"与资料不符","source":{source},"basis":"{basis}"}}"#
+    )
+}
+
+const ROLL_CALL: &str = "罗恩站在队伍前面，照常点名发令";
+const HARBOR: &str = "三艘粮船刚刚靠岸";
+const FROZEN: &str = "银港每年冬季封冻三个月，期间没有海运。";
+
+/// 两处真的矛盾、一条新设定，另有三条捏造的结果。
+fn reviewer(prompt: &str) -> String {
+    let answers = [
+        conflict(prompt, ROLL_CALL, "罗恩", "此时：被停职。"),
+        conflict(prompt, HARBOR, "银港 冬季状态 封冻三个月", FROZEN),
+        r#"{"kind":"new","quote":"在灰鸦驿站换了马","type":"地点","name":"灰鸦驿站"}"#.into(),
+        conflict(prompt, ROLL_CALL, "罗恩", "罗恩已经死去。"),
+        conflict(prompt, "罗恩拔出了剑", "罗恩", "此时：被停职。"),
+        format!(
+            r#"{{"kind":"conflict","quote":"{HARBOR}","note":"无据","source":99,"basis":"封冻"}}"#
+        ),
+    ];
+    format!("```json\n[{}]\n```", answers.join(","))
+}
+
+fn check(fixture: &Fixture, chapter: &str) -> ameya_core::services::jobs::AiJob {
+    let input = JobInput::ChapterCheck {
+        chapter: chapter.into(),
+        title: "第一章".into(),
+    };
+    let job = fixture
+        .studio
+        .submit_job(&fixture.project_id, AiProviderKind::ClaudeCli, input)
+        .unwrap();
+    fixture.studio.run_job(&job.id).unwrap()
+}
+
+fn first(fixture: &Fixture) -> ChapterReview {
+    fixture
+        .studio
+        .chapters(&fixture.project_id)
+        .unwrap()
+        .remove(0)
+}
+
+#[test]
+fn a_check_marks_planted_conflicts_and_drops_invented_grounds() {
+    let fixture = fixture(FakeGateway::new(|prompt, _| Ok(reviewer(prompt))));
+    let chapter = first(&fixture);
+    assert_eq!(chapter.state, ChapterState::Unchecked);
+    let scope = fixture.studio.chapter_scope(&chapter.chapter.id).unwrap();
+    assert_eq!(scope.chars, chapter.chapter.body.chars().count());
+
+    let job = check(&fixture, &chapter.chapter.id);
+
+    assert_eq!(job.output_text, "发现 2 处矛盾，1 条新设定等待确认");
+    assert_eq!(job.references.len(), scope.sources);
+    let prompt = fixture.gateway.prompts.lock().unwrap()[0].clone();
+    assert!(prompt.contains("代理指挥"));
+    assert!(!prompt.contains("在银港"), "这一章之后的变化不能发出去");
+    let review = first(&fixture);
+    assert_eq!(review.state, ChapterState::Checked);
+    let found: Vec<_> = review
+        .findings
+        .iter()
+        .map(|finding| (finding.quote.as_str(), finding.basis.as_str()))
+        .collect();
+    assert_eq!(found, [(ROLL_CALL, "此时：被停职。"), (HARBOR, FROZEN)]);
+    let logs = fixture.studio.job_logs(&job.id).unwrap();
+    assert!(logs.iter().any(|log| log.message.contains("丢弃 3 条")));
+    let proposals = fixture.studio.proposals(&fixture.project_id).unwrap();
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0].source, "章节「第一章 封港之前」");
+    assert_eq!(proposals[0].content.name, "灰鸦驿站");
+}
+
+#[test]
+fn settled_findings_follow_the_text_through_a_replacement_and_a_new_check() {
+    let fixture = fixture(FakeGateway::new(|prompt, _| Ok(reviewer(prompt))));
+    let studio = &fixture.studio;
+    let id = first(&fixture).chapter.id;
+    check(&fixture, &id);
+    let findings = first(&fixture).findings;
+    assert!(studio
+        .settle_finding(&findings[0].id, Resolution::Kept, " ")
+        .is_err());
+    studio
+        .settle_finding(&findings[0].id, Resolution::Kept, "他在违抗命令")
+        .unwrap();
+    studio
+        .settle_finding(&findings[1].id, Resolution::Setting, "")
+        .unwrap();
+
+    let body = first(&fixture).chapter.body;
+    let old = studio
+        .replace_chapter(
+            &id,
+            ImportSource::Text(body.replace(HARBOR, "码头空无一人")),
+        )
+        .unwrap();
+    let review = first(&fixture);
+    assert_eq!(old, body);
+    assert_eq!(review.state, ChapterState::TextChanged);
+    assert!(review.holds(&review.findings[0]));
+    assert!(!review.holds(&review.findings[1]), "已不在正文中");
+    assert_eq!(review.open().count(), 0);
+
+    studio.set_chapter_body(&id, old).unwrap();
+    assert_eq!(first(&fixture).state, ChapterState::Checked);
+    check(&fixture, &id);
+    let review = first(&fixture);
+    assert_eq!(review.findings.len(), 2);
+    assert_eq!(review.findings[0].reason, "他在违抗命令");
+    assert_eq!(
+        review.findings[1].resolution,
+        Resolution::Open,
+        "设定没有改，仍然要提醒"
+    );
+    assert_eq!(studio.proposals(&fixture.project_id).unwrap().len(), 1);
+}
+
+#[test]
+fn changing_a_source_marks_the_chapter_as_outdated() {
+    let fixture = fixture(FakeGateway::new(|prompt, _| Ok(reviewer(prompt))));
+    let studio = &fixture.studio;
+    let id = first(&fixture).chapter.id;
+    check(&fixture, &id);
+    let library = studio.snapshot(&fixture.project_id).unwrap();
+    let ron = library
+        .characters
+        .iter()
+        .find(|character| character.name == "罗恩")
+        .unwrap()
+        .clone();
+    let draft = CharacterDraft {
+        project_id: ron.project_id,
+        name: ron.name,
+        aliases: ron.aliases,
+        summary: ron.summary,
+        appearance: ron.appearance,
+        goals: "重新掌管城墙".into(),
+        motivations: ron.motivations,
+        fears: ron.fears,
+        voice: ron.voice,
+        faction: ron.faction,
+        tags: ron.tags,
+    };
+    studio.save_character(Some(&ron.id), draft, &[]).unwrap();
+    assert_eq!(
+        first(&fixture).state,
+        ChapterState::SettingChanged(vec!["罗恩".into()])
+    );
+}
+
+#[test]
+fn a_failed_part_keeps_the_rest_and_says_what_was_missed() {
+    let fixture = fixture(FakeGateway::new(|prompt, _| {
+        if prompt.contains("第二段开头") {
+            Err("连接中断".into())
+        } else {
+            Ok(reviewer(prompt))
+        }
+    }));
+    let studio = &fixture.studio;
+    let text = format!(
+        "{ROLL_CALL}。\n{}\n第二段开头{}",
+        "雪".repeat(1900),
+        "风".repeat(1500)
+    );
+    let ids = studio
+        .add_chapters(&fixture.project_id, ImportSource::Text(text))
+        .unwrap();
+    let job = check(&fixture, &ids[0]);
+
+    assert_eq!(job.status, "succeeded");
+    assert_eq!(job.output_text, "发现 1 处矛盾，有 1 段没有检查");
+    let review = studio.chapters(&fixture.project_id).unwrap().pop().unwrap();
+    assert_eq!(review.chapter.title, "第 2 章");
+    let theft = first(&fixture).chapter.event_id;
+    assert_eq!(review.chapter.event_id, theft, "沿用上一章的时间");
+    assert_eq!(review.chapter.check.unwrap().missed.len(), 1);
+}
+
+#[test]
+fn chapters_split_move_and_travel_with_the_archive() {
+    let source = fixture(FakeGateway::new(|prompt, _| Ok(reviewer(prompt))));
+    let studio = &source.studio;
+    let id = first(&source).chapter.id;
+    check(&source, &id);
+    let added = studio
+        .add_chapters(
+            &source.project_id,
+            ImportSource::Text("第二章 码头\n风停了。\n第三章 账册\n天亮了。".into()),
+        )
+        .unwrap();
+    studio.arrange_chapter(&added[1], Some(&id)).unwrap();
+    studio.delete_chapter(&added[0]).unwrap();
+    let titles = |project: &str| -> Vec<_> {
+        studio
+            .chapters(project)
+            .unwrap()
+            .into_iter()
+            .map(|review| review.chapter.title)
+            .collect()
+    };
+    assert_eq!(
+        titles(&source.project_id),
+        ["第三章 账册", "第一章 封港之前"]
+    );
+    studio.restore_chapter(&added[0]).unwrap();
+    assert_eq!(titles(&source.project_id).len(), 3);
+
+    let path = source.dir.path().join("archive.json");
+    studio.export_project(&source.project_id, &path).unwrap();
+    let copy = studio.import_project(&path).unwrap();
+    let copied = studio.chapters(&copy.id).unwrap().remove(1);
+    assert_eq!(copied.chapter.title, "第一章 封港之前");
+    assert_eq!(copied.state, ChapterState::Checked, "搬走后不必重新检查");
+    assert_eq!(copied.findings.len(), 2);
+    let copied_ids = studio.snapshot(&copy.id).unwrap();
+    assert!(copied_ids
+        .characters
+        .iter()
+        .any(|character| character.id == copied.findings[0].entity.entity_id));
 }
