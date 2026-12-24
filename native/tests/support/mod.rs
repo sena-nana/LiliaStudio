@@ -43,9 +43,12 @@ impl AiGateway for EchoGateway {
     fn chat(
         &self,
         _: AiProviderKind,
-        _: Vec<ChatMessage>,
+        messages: Vec<ChatMessage>,
         _: &dyn Fn() -> bool,
     ) -> Result<String, String> {
+        if messages[0].content.contains("核对小说正文") {
+            return Ok(review(&messages[1].content));
+        }
         Ok("罗恩会**有条件地**信任北境：\n\n- 他欠艾琳一个人情\n- 粮道仍被王庭控制".into())
     }
 
@@ -56,6 +59,40 @@ impl AiGateway for EchoGateway {
     fn embedding_model(&self) -> Result<Option<String>, String> {
         Ok(None)
     }
+}
+
+/// 指出示例章节里埋入的两处矛盾、一条新设定，另外捏造一条依据。
+fn review(prompt: &str) -> String {
+    let source = |title: &str| {
+        prompt
+            .lines()
+            .find(|line| line.starts_with('[') && line.ends_with(&format!("] {title}")))
+            .and_then(|line| line[1..].split(']').next())
+            .unwrap_or("0")
+    };
+    let conflict = |quote: &str, note: &str, title: &str, basis: &str| {
+        format!(
+            r#"{{"kind":"conflict","quote":"{quote}","note":"{note}","source":{},"basis":"{basis}"}}"#,
+            source(title)
+        )
+    };
+    let found = [
+        conflict(
+            "罗恩站在队伍前面，照常点名发令",
+            "罗恩这时已经被停职，不能再指挥守夜人。",
+            "罗恩",
+            "被停职，拒绝作证。",
+        ),
+        conflict(
+            "三艘粮船刚刚靠岸",
+            "隆冬时银港封冻，粮船进不了港。",
+            "银港 冬季状态 封冻三个月",
+            "银港每年冬季封冻三个月，期间没有海运。",
+        ),
+        conflict("塞拉合上账册", "塞拉不识字。", "塞拉", "塞拉从不识字。"),
+        r#"{"kind":"new","quote":"在灰鸦驿站换了马","type":"地点","name":"灰鸦驿站"}"#.into(),
+    ];
+    format!("[{}]", found.join(","))
 }
 
 pub fn open_studio(dir: &Path) -> Result<Studio, String> {
@@ -285,6 +322,20 @@ impl Bench {
             bounds.x + bounds.width / 2.0,
             bounds.y + bounds.height / 2.0,
         )
+    }
+
+    /// 点这个节点里离左上角 `offset` 的位置。
+    pub fn click_in(&mut self, label: &str, offset: (f32, f32)) {
+        let bounds = self
+            .nodes()
+            .into_iter()
+            .find(|node| node.label.as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("没有「{label}」"))
+            .bounds;
+        self.host
+            .click(self.window, (bounds.x + offset.0, bounds.y + offset.1))
+            .unwrap();
+        self.settle();
     }
 
     /// 清单里各行的名称，从上到下。

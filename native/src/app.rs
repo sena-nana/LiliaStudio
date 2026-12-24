@@ -11,6 +11,7 @@ use std::{
 use ameya_core::{
     ai::settings::AiProviderKind,
     domain::{
+        chapter::Resolution,
         check_waiver::CheckWaiver,
         project::ProjectDraft,
         proposal::ProposalContent,
@@ -74,7 +75,9 @@ const JOB_POLL: Duration = Duration::from_millis(800);
 const DIALOG_EXPORT: u64 = 1;
 const DIALOG_IMPORT: u64 = 2;
 const DIALOG_DOCUMENTS: u64 = 3;
+const DIALOG_CHAPTERS: u64 = 4;
 const EXTRACT: &str = "importExtract";
+const CHECK: &str = "chapterCheck";
 const NOTICE_LAYER: i32 = 2000;
 const MINI: &str = "mini";
 
@@ -167,6 +170,19 @@ impl<S: StudioSource> AmeyaApp<S> {
         self.ui.set_issues(audit_snapshot(&library));
         self.ui.disputes.set(disputed_rumors(&library));
         self.ui.library.set(library);
+        if self.ui.area.get_untracked() == Area::Audit {
+            self.load_chapters()?;
+        }
+        Ok(())
+    }
+
+    /// 要逐条核对用过的资料，只在检查页和章节有变动时读取。
+    fn load_chapters(&self) -> Result<(), String> {
+        let chapters = match self.ui.project_id.get_untracked() {
+            Some(project) => self.studio()?.chapters(&project)?,
+            None => Vec::new(),
+        };
+        self.ui.chapters.set(chapters);
         Ok(())
     }
 
@@ -197,6 +213,9 @@ impl<S: StudioSource> AmeyaApp<S> {
         self.ui.enter_audit();
         self.ui.audit_tab.set(AuditTab::Problems);
         self.ui.proposal_open.set(None);
+        self.ui.chapter_open.set(None);
+        self.ui.finding.set(None);
+        self.load_chapters()?;
         self.load_proposals()?;
         self.load_jobs()?;
         self.save_preferences()
@@ -888,12 +907,16 @@ impl<S: StudioSource> AmeyaApp<S> {
         Ok(())
     }
 
+    fn suggest_provider(&mut self) {
+        self.post(
+            Notice::message("还没有启用 AI 服务", ToastTone::Info)
+                .action("去设置", Msg::OpenSettings(SettingsPage::Providers)),
+        );
+    }
+
     fn ask_extract(&mut self, source: String, proposals: Vec<String>) -> Result<(), String> {
         let Ok(provider) = self.chosen_provider() else {
-            self.post(
-                Notice::message("还没有启用 AI 服务", ToastTone::Info)
-                    .action("去设置", Msg::OpenSettings(SettingsPage::Providers)),
-            );
+            self.suggest_provider();
             return Ok(());
         };
         let chosen: Vec<_> = self.ui.proposals.with_untracked(|pending| {
@@ -926,6 +949,147 @@ impl<S: StudioSource> AmeyaApp<S> {
             },
         );
         Ok(())
+    }
+
+    // ---- 章节 ----
+
+    fn edit_chapter(&self, id: Option<String>) -> Result<(), String> {
+        self.project_id()?;
+        let name = id.as_ref().and_then(|id| {
+            self.ui.chapters.with_untracked(|chapters| {
+                let review = chapters.iter().find(|review| review.chapter.id == *id)?;
+                Some(review.chapter.title.clone())
+            })
+        });
+        self.ui.chapter_name.set(name.unwrap_or_default());
+        self.ui.chapter_text.set(String::new());
+        self.ui.chapter_edited.set(id);
+        self.ui.chapter_dialog.set(true);
+        Ok(())
+    }
+
+    fn save_chapter(&mut self, source: Option<ImportSource>) -> Result<(), String> {
+        let studio = self.studio()?;
+        let Some(id) = self.ui.chapter_edited.get_untracked() else {
+            let added = studio.add_chapters(&self.project_id()?, source.ok_or("请先粘贴正文")?)?;
+            self.ui.chapter_dialog.set(false);
+            self.load_chapters()?;
+            self.show_chapters();
+            // 拆成几章时先看清单，核对各章的名称和时间。
+            self.ui
+                .chapter_open
+                .set(added.first().filter(|_| added.len() == 1).cloned());
+            self.ui.finding.set(None);
+            return Ok(());
+        };
+        studio.rename_chapter(&id, &self.ui.chapter_name.get_untracked())?;
+        let replaced = source
+            .map(|source| studio.replace_chapter(&id, source))
+            .transpose()?;
+        self.ui.chapter_dialog.set(false);
+        self.load_chapters()?;
+        if let Some(body) = replaced {
+            self.post(
+                Notice::message("已换上新的正文", ToastTone::Success)
+                    .action("撤销", Msg::SetChapterBody { id, body }),
+            );
+        }
+        Ok(())
+    }
+
+    fn show_chapters(&self) {
+        self.ui.audit_tab.set(AuditTab::Chapters);
+        self.ui.area.set(Area::Audit);
+    }
+
+    fn open_chapter(&self, id: String) -> Result<(), String> {
+        self.load_chapters()?;
+        self.show_chapters();
+        self.ui.chapter_open.set(Some(id));
+        self.show_first_finding();
+        Ok(())
+    }
+
+    fn show_first_finding(&self) {
+        self.ui.keeping.set(false);
+        self.ui.finding.set(None);
+        self.ui
+            .finding
+            .set(nana_ui::runtime::view::untrack(|| self.ui.next_finding()));
+    }
+
+    fn ask_check(&mut self, id: String) -> Result<(), String> {
+        let Ok(provider) = self.chosen_provider() else {
+            self.suggest_provider();
+            return Ok(());
+        };
+        let studio = self.studio()?;
+        let scope = studio.chapter_scope(&id)?;
+        let more = if studio.searches_by_meaning() {
+            "，另外可能补上几条意思相近的资料"
+        } else {
+            ""
+        };
+        let title = self
+            .ui
+            .chapters
+            .with_untracked(|chapters| {
+                let review = chapters.iter().find(|review| review.chapter.id == id)?;
+                Some(review.chapter.title.clone())
+            })
+            .ok_or("这一章已被删除")?;
+        let confirmation = Confirmation {
+            title: "用 AI 检查这一章",
+            detail: format!(
+                "会把「{title}」的 {} 字正文和 {} 条资料发送给 {}{more}。",
+                scope.chars,
+                scope.sources,
+                provider.label()
+            )
+            .into(),
+            action: "发送并检查",
+            danger: false,
+        };
+        self.confirm(
+            confirmation,
+            Msg::CheckChapter {
+                provider,
+                chapter: id,
+                title,
+            },
+        );
+        Ok(())
+    }
+
+    fn settle_finding(
+        &mut self,
+        id: &str,
+        resolution: Resolution,
+        reason: &str,
+    ) -> Result<(), String> {
+        self.studio()?.settle_finding(id, resolution, reason)?;
+        self.ui.keeping.set(false);
+        self.load_chapters()?;
+        match resolution {
+            Resolution::Setting => {
+                let entity = self.ui.chapters.with_untracked(|chapters| {
+                    chapters
+                        .iter()
+                        .flat_map(|review| &review.findings)
+                        .find(|finding| finding.id == id)
+                        .map(|finding| finding.entity.clone())
+                });
+                self.open(entity.ok_or("这处矛盾已经不在了")?)
+            }
+            // 处理完接着看下一处，都处理完时留在这里。
+            Resolution::Text | Resolution::Kept => {
+                if let Some(next) = nana_ui::runtime::view::untrack(|| self.ui.next_finding()) {
+                    self.ui.finding.set(Some(next));
+                }
+                Ok(())
+            }
+            Resolution::Open => Ok(()),
+        }
     }
 
     // ---- 关系与成长 ----
@@ -1034,7 +1198,7 @@ impl<S: StudioSource> AmeyaApp<S> {
             .iter()
             .filter(|job| job.is_active())
             .chain(&finished)
-            .any(|job| job.job_type == EXTRACT)
+            .any(|job| [EXTRACT, CHECK].contains(&job.job_type.as_str()))
         {
             self.load_proposals()?;
         }
@@ -1056,6 +1220,25 @@ impl<S: StudioSource> AmeyaApp<S> {
             self.load_index();
         } else if watching {
             return Ok(());
+        }
+        if let JobInput::ChapterCheck { chapter, .. } = input {
+            self.load_chapters()?;
+            let open = self
+                .ui
+                .chapter_open
+                .with_untracked(|open| open.as_ref() == Some(&chapter));
+            if open {
+                self.show_first_finding();
+            }
+            if job.status == "succeeded" {
+                let notice = Notice::message(job.output_text.clone(), ToastTone::Success);
+                self.post(if open {
+                    notice
+                } else {
+                    notice.action("查看", Msg::OpenChapter(chapter))
+                });
+                return Ok(());
+            }
         }
         if job.job_type == EXTRACT && job.status == "succeeded" {
             self.notify(job.output_text.clone(), ToastTone::Success);
@@ -1549,6 +1732,7 @@ impl<S: StudioSource> AmeyaApp<S> {
                     self.ui.graph_viewport.set(None);
                 }
                 if area == Area::Audit {
+                    self.load_chapters()?;
                     self.ui.enter_audit();
                 }
                 self.ui.area.set(area);
@@ -1655,6 +1839,68 @@ impl<S: StudioSource> AmeyaApp<S> {
                 source,
                 proposals,
             } => self.submit(provider, JobInput::ImportExtract { source, proposals })?,
+
+            Msg::EditChapter(id) => self.edit_chapter(id)?,
+            Msg::CloseChapterDialog => self.ui.chapter_dialog.set(false),
+            Msg::PickChapters => {
+                let kind = if self.ui.chapter_edited.with_untracked(Option::is_some) {
+                    FileDialogKind::OpenFile
+                } else {
+                    FileDialogKind::OpenFiles
+                };
+                update.window_commands.push(WindowCommand::OpenFileDialog {
+                    id: context.window_id(),
+                    request: FileDialogRequest::new(DIALOG_CHAPTERS, kind)
+                        .title("选择正文")
+                        .filters([FileFilter::new("Markdown、文本和 Word", EXTENSIONS)]),
+                });
+            }
+            Msg::SaveChapter(source) => self.save_chapter(source)?,
+            Msg::SetChapterBody { id, body } => {
+                self.studio()?.set_chapter_body(&id, body)?;
+                self.load_chapters()?;
+            }
+            Msg::OpenChapter(id) => self.open_chapter(id)?,
+            Msg::CloseChapter => {
+                self.ui.chapter_open.set(None);
+                self.ui.finding.set(None);
+            }
+            Msg::PlaceChapter { id, event } => {
+                self.studio()?.place_chapter(&id, event)?;
+                self.load_chapters()?;
+            }
+            Msg::ArrangeChapter { id, before } => {
+                self.studio()?.arrange_chapter(&id, before.as_deref())?;
+                self.load_chapters()?;
+            }
+            Msg::DeleteChapter(id) => {
+                self.studio()?.delete_chapter(&id)?;
+                self.ui.chapter_open.set(None);
+                self.load_chapters()?;
+                self.post(
+                    Notice::message("已删除这一章", ToastTone::Info)
+                        .action("撤销", Msg::RestoreChapter(id)),
+                );
+            }
+            Msg::RestoreChapter(id) => {
+                self.studio()?.restore_chapter(&id)?;
+                self.load_chapters()?;
+            }
+            Msg::AskCheck(id) => self.ask_check(id)?,
+            Msg::CheckChapter {
+                provider,
+                chapter,
+                title,
+            } => self.submit(provider, JobInput::ChapterCheck { chapter, title })?,
+            Msg::ShowFinding(id) => {
+                self.ui.keeping.set(false);
+                self.ui.finding.set(Some(id));
+            }
+            Msg::SettleFinding {
+                id,
+                resolution,
+                reason,
+            } => self.settle_finding(&id, resolution, &reason)?,
 
             Msg::KeepIssue { key, reason } => self.keep_issue(key, reason)?,
             Msg::UnkeepIssue(key) => {
@@ -1974,7 +2220,8 @@ impl<S: StudioSource> AmeyaApp<S> {
             }
             Area::Assistant => self.ui.job_id.set(None),
             Area::Settings => self.select_template(None),
-            Area::Timeline | Area::Audit => {}
+            Area::Audit => self.ui.finding.set(None),
+            Area::Timeline => {}
         }
     }
 
@@ -2442,6 +2689,7 @@ fn dialog_message(id: u64, paths: &[PathBuf]) -> Option<Msg> {
     Some(match id {
         DIALOG_EXPORT => Msg::ExportTo(path),
         DIALOG_DOCUMENTS => Msg::ImportSettings(ImportSource::Files(paths.to_vec())),
+        DIALOG_CHAPTERS => Msg::SaveChapter(Some(ImportSource::Files(paths.to_vec()))),
         _ => Msg::ImportFrom(path),
     })
 }

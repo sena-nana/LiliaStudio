@@ -25,10 +25,13 @@ use super::{
 };
 use crate::{
     message::Msg,
-    palette::{commands_found, objects_found, Found, Target},
+    palette::{chapters_found, commands_found, objects_found, Found, Target},
     rich_convert::{mark_matches, tint_mentions, MentionColors},
     ui::{objects, title_of, Finder, Kind, Selection, Ui},
 };
+
+/// 命中的一段前后各读几段。
+const CONTEXT_PARAGRAPHS: usize = 10;
 
 pub fn dialog(ui: Ui) -> impl IntoView {
     let finder = ui.finder;
@@ -41,7 +44,7 @@ pub fn dialog(ui: Ui) -> impl IntoView {
                 ui.searching.set(false);
             }
         })
-        .title_content(input(finder, found, "搜索对象或命令"))
+        .title_content(input(finder, found, "搜索对象、章节或命令"))
         .body(
             row()
                 .css(css! { width: 100%; height: 56vh; gap: theme(space-xxxl); align-items: stretch; })
@@ -64,7 +67,7 @@ pub fn compact(ui: Ui) -> impl IntoView {
     column()
         .css(css! { width: 100%; height: 100%; padding: 0 theme(space-xl) theme(space-xl) theme(space-xl); gap: theme(space-md); })
         .children((
-            input(finder, found, "搜索对象"),
+            input(finder, found, "搜索对象或章节"),
             column()
                 .css(css! { width: 100%; max-height: 40%; flex-shrink: 0; padding: 0 0 theme(space-md) 0; })
                 .children(list(ui, finder, found)),
@@ -92,6 +95,10 @@ fn results(
                 let semantic: &[_] = if *asked == query { semantic } else { &[] };
                 objects_found(&query, &recent, rows, semantic)
             });
+            found.extend(
+                ui.chapters
+                    .with(|chapters| chapters_found(&query, chapters)),
+            );
             if commands {
                 found.extend(commands_found(&query));
             }
@@ -179,7 +186,7 @@ fn result(ui: Ui, finder: Finder, page: NodeRef, index: usize, item: Found) -> i
         .bind(move |row| row.state = active(selected()))
         .tools(muted(item.hint.unwrap_or_default()))
         .on_cx(move |_, _: &Activate, cx| {
-            let reads = matches!(item.target, Target::Object(_));
+            let reads = !matches!(item.target, Target::Command(_));
             if reads && finder.selected.get_untracked() != index {
                 finder.selected.set(index);
                 cx.dispatch_program_all(Msg::FocusSearch);
@@ -193,7 +200,7 @@ fn result(ui: Ui, finder: Finder, page: NodeRef, index: usize, item: Found) -> i
 
 #[derive(Clone, PartialEq)]
 struct Preview {
-    entity: EntityRef,
+    target: Target,
     title: String,
     state: String,
     passages: Vec<RichText>,
@@ -245,10 +252,36 @@ fn read(ui: Ui, entity: EntityRef, query: &str) -> Option<Preview> {
             .map(|(_, text)| text.clone())
             .filter(|text| !text.text().trim().is_empty())
             .collect(),
-        entity,
+        target: Target::Object(entity),
         title,
         state,
         query,
+    })
+}
+
+/// 只读命中的地方和前后几段，打开后再看整章。
+fn read_chapter(ui: Ui, id: &str, query: &str) -> Option<Preview> {
+    let query = query.trim().to_lowercase();
+    ui.chapters.with(|chapters| {
+        let chapter = &chapters.iter().find(|item| item.chapter.id == id)?.chapter;
+        let paragraphs: Vec<_> = chapter.body.lines().collect();
+        let hit = paragraphs
+            .iter()
+            .position(|text| !hits(text, &query).is_empty())
+            .unwrap_or(0);
+        let from = hit.saturating_sub(CONTEXT_PARAGRAPHS);
+        Some(Preview {
+            target: Target::Chapter(id.into()),
+            title: chapter.title.clone(),
+            state: String::new(),
+            passages: paragraphs[from..]
+                .iter()
+                .take(CONTEXT_PARAGRAPHS * 2 + 1)
+                .map(|text| RichText::new(*text))
+                .collect(),
+            tags: String::new(),
+            query: query.clone(),
+        })
     })
 }
 
@@ -256,6 +289,7 @@ fn preview(ui: Ui, finder: Finder, found: Computed<Vec<Found>>) -> impl IntoView
     let theme = theme_signal();
     let shown = computed(move || match chosen(finder, found)? {
         Target::Object(entity) => finder.query.with(|query| read(ui, entity, query)),
+        Target::Chapter(id) => finder.query.with(|query| read_chapter(ui, &id, query)),
         Target::Command(_) => None,
     });
     dynamic(shown, move |shown| {
@@ -289,7 +323,7 @@ fn preview(ui: Ui, finder: Finder, found: Computed<Vec<Found>>) -> impl IntoView
                                 column()
                                     .css(css! { flex-grow: 1; min-width: 0; })
                                     .children(title(shown.title.clone())),
-                                action("打开", Msg::Choose(Target::Object(shown.entity.clone()))),
+                                action("打开", Msg::Choose(shown.target.clone())),
                             )),
                         [&shown.state, &shown.tags]
                             .into_iter()

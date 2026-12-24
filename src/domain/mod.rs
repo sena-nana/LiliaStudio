@@ -1,4 +1,5 @@
 pub mod axiom;
+pub mod chapter;
 pub mod character;
 pub mod check_waiver;
 pub mod entry;

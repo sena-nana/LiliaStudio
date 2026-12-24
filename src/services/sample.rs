@@ -1,10 +1,11 @@
-//! 首次使用时可一键创建的示例项目，数据覆盖四类对象、关系、变化和一处规则冲突。
+//! 首次使用时可一键创建的示例项目，数据覆盖四类对象、关系、变化、一处规则冲突和一章正文。
 
 use rusqlite::{params, Connection};
 
 use crate::{
     domain::{
         axiom::{AxiomDraft, AxiomRepository},
+        chapter::ChapterRepository,
         character::{CharacterDraft, CharacterRepository},
         entry::{EntryDraft, EntryRepository},
         entry_rich_text::{entry_rich_text_to_plain_text, mention_node},
@@ -187,8 +188,24 @@ pub fn create_sample_project(connection: &Connection) -> rusqlite::Result<Projec
     sample.mention(&metal, &wall, "北方城墙")?;
     sample.mention(&wall, &metal, "月光金属")?;
 
+    // 与资料有两处矛盾：罗恩此时已被停职，银港冬季没有海运。灰鸦驿站还没有设定。
+    ChapterRepository::new(connection).create(
+        &project.id,
+        "第一章 封港之前",
+        CHAPTER,
+        Some(&theft.entity_id),
+    )?;
+
     Ok(project)
 }
+
+const CHAPTER: &str = "\
+雪从入夜起就没有停过。艾琳沿着北方城墙走了一圈，护符的光比昨天又暗了些。
+城门下，守夜人已经列队。罗恩站在队伍前面，照常点名发令，没有人觉得哪里不对。
+“矿脉的事，您再想想。”艾琳压低声音。罗恩看了她一眼，没有回答。
+天亮前她骑马南下，在灰鸦驿站换了马，第二天傍晚赶到银港。
+正是隆冬，码头上灯火通明，三艘粮船刚刚靠岸，脚夫们喊着号子往仓库里搬。
+塞拉合上账册，像是早就知道她会来。";
 
 /// 对象、种类、键、内容、引用、说明。
 type ChangeSeed<'a> = (

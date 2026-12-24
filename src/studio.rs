@@ -9,6 +9,7 @@ use std::{
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{
     ai::{
@@ -25,6 +26,7 @@ use crate::{
     },
     domain::{
         axiom::{Axiom, AxiomDraft, AxiomRepository},
+        chapter::{Chapter, ChapterRepository, Resolution},
         character::{Character, CharacterDraft, CharacterRepository},
         check_waiver::{CheckWaiver, CheckWaiverRepository},
         entry::{Entry, EntryDraft, EntryRepository},
@@ -43,6 +45,10 @@ use crate::{
         batch::{
             change_objects, delete_object, restore_object, undo_change, BatchChange, BatchUndo,
         },
+        chapter_check::{
+            chapter_segments, check_scope, CheckOutcome, CheckScope, Materials, SegmentCheck,
+        },
+        chapters::{arrange_chapter, chapter_body, review_chapters, split_chapters, ChapterReview},
         documents::{read_document, read_pasted},
         extraction::extraction_batches,
         history::{
@@ -528,6 +534,9 @@ impl Studio {
             JobInput::ImportExtract { proposals, .. } => {
                 return self.extract_proposals(&job.id, provider, &proposals)
             }
+            JobInput::ChapterCheck { chapter, .. } => {
+                return self.check_chapter(project_id, &job.id, provider, &chapter)
+            }
             JobInput::AgentChat {
                 question,
                 template_id,
@@ -709,6 +718,93 @@ impl Studio {
         }
     }
 
+    /// 一段失败时保留其他段的结果，并记下哪里没有检查；全部失败才算任务失败。
+    fn check_chapter(
+        &self,
+        project_id: &str,
+        job_id: &str,
+        provider: AiProviderKind,
+        chapter_id: &str,
+    ) -> Result<String, String> {
+        let chapter = self
+            .read(|connection| ChapterRepository::new(connection).get(chapter_id))?
+            .ok_or("这一章已被删除")?;
+        let (mut answers, mut dropped, mut reason) = (Vec::new(), 0, None);
+        let mut by_meaning = true;
+        for text in chapter_segments(&chapter) {
+            let semantic = if by_meaning {
+                self.semantic_matches(project_id, &text)
+            } else {
+                Ok(Vec::new())
+            };
+            let semantic = match semantic {
+                Ok(matches) => matches,
+                Err(error) => {
+                    by_meaning = false;
+                    self.log_job(
+                        job_id,
+                        "warn",
+                        &format!("语义检索不可用，仅按名称找资料：{error}"),
+                    )?;
+                    Vec::new()
+                }
+            };
+            let segment = self.read(|connection| {
+                let library = load_project_snapshot(connection, project_id)?;
+                let materials = Materials::new(connection, project_id, &library)?;
+                Ok(SegmentCheck::new(&materials, &chapter, text, &semantic))
+            })?;
+            let answer = self
+                .gateway
+                .chat(provider, segment.messages(), &|| self.is_cancelled(job_id));
+            if self.is_cancelled(job_id) {
+                return Ok(String::new());
+            }
+            let answer = match answer.and_then(|answer| segment.read(&answer)) {
+                Ok(answer) => {
+                    dropped += answer.dropped;
+                    Some(answer)
+                }
+                Err(error) => {
+                    self.log_job(job_id, "warn", &format!("有一段没有检查：{error}"))?;
+                    reason = Some(error);
+                    None
+                }
+            };
+            answers.push((segment, answer));
+        }
+        let missed = answers
+            .iter()
+            .filter(|(_, answer)| answer.is_none())
+            .count();
+        if let Some(error) = reason.filter(|_| missed == answers.len()) {
+            return Err(error);
+        }
+        if dropped > 0 {
+            self.log_job(
+                job_id,
+                "info",
+                &format!("丢弃 {dropped} 条在正文或资料里找不到原文的结果"),
+            )?;
+        }
+        let outcome = CheckOutcome { answers };
+        let found = self.write(|connection| {
+            jobs::save_job_references(connection, job_id, &outcome.references())?;
+            outcome.store(connection, &chapter)
+        })?;
+        let mut parts = vec![match found.conflicts {
+            0 => "没有发现矛盾".to_string(),
+            count => format!("发现 {count} 处矛盾"),
+        }];
+        if found.settings > 0 {
+            parts.push(format!("{} 条新设定等待确认", found.settings));
+        }
+        if missed > 0 {
+            parts.push(format!("有 {missed} 段没有检查"));
+        }
+        Ok(parts.join("，"))
+    }
+
     fn log_job(&self, job_id: &str, level: &str, message: &str) -> Result<(), String> {
         self.write(|connection| jobs::append_job_log(connection, job_id, level, message))
             .map(drop)
@@ -733,21 +829,7 @@ impl Studio {
         project_id: Option<&str>,
         source: ImportSource,
     ) -> Result<ImportReport, String> {
-        let documents = match source {
-            ImportSource::Text(text) => vec![("粘贴的文字".to_string(), read_pasted(&text))],
-            ImportSource::Files(paths) => paths
-                .iter()
-                .map(|path| {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    let blocks = fs::read(path)
-                        .map_err(|error| error.to_string())
-                        .and_then(|bytes| read_document(path, &bytes))
-                        .map_err(|error| format!("「{name}」没有导入：{error}"))?;
-                    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-                    Ok((stem.into_owned(), blocks))
-                })
-                .collect::<Result<Vec<_>, String>>()?,
-        };
+        let documents = read_source(source)?;
         let sources: Vec<_> = documents
             .into_iter()
             .map(|(source, blocks)| {
@@ -866,6 +948,128 @@ impl Studio {
         self.write(|connection| {
             ProposalRepository::new(connection).set_status(ids, ProposalStatus::Pending)
         })
+    }
+
+    // ---- 章节 ----
+
+    pub fn chapters(&self, project_id: &str) -> Result<Vec<ChapterReview>, String> {
+        self.read(|connection| review_chapters(connection, project_id))
+    }
+
+    /// 加在最后，发生的时间默认沿用上一章。返回新章节的编号。
+    pub fn add_chapters(
+        &self,
+        project_id: &str,
+        source: ImportSource,
+    ) -> Result<Vec<String>, String> {
+        let pasted = matches!(source, ImportSource::Text(_));
+        let chapters: Vec<_> = read_source(source)?
+            .into_iter()
+            .flat_map(|(source, blocks)| {
+                let name = if pasted { "" } else { source.as_str() };
+                split_chapters(name, &blocks)
+            })
+            .collect();
+        if chapters.is_empty() {
+            return Err("没有找到正文".into());
+        }
+        self.write(|connection| {
+            let repository = ChapterRepository::new(connection);
+            let existing = repository.list_project(project_id)?;
+            let event = existing.last().and_then(|last| last.event_id.clone());
+            chapters
+                .iter()
+                .enumerate()
+                .map(|(index, (title, body))| {
+                    let title = match title.as_str() {
+                        "" => format!("第 {} 章", existing.len() + index + 1),
+                        title => title.into(),
+                    };
+                    repository.create(project_id, &title, body, event.as_deref())
+                })
+                .collect()
+        })
+    }
+
+    /// 换上改过的正文，返回原来的正文供撤销。
+    pub fn replace_chapter(&self, id: &str, source: ImportSource) -> Result<String, String> {
+        let blocks: Vec<_> = read_source(source)?
+            .into_iter()
+            .flat_map(|(_, blocks)| blocks)
+            .collect();
+        self.set_chapter_body(id, required(&chapter_body(&blocks), "没有找到正文")?)
+    }
+
+    pub fn set_chapter_body(&self, id: &str, body: String) -> Result<String, String> {
+        self.change_chapter(id, |chapter| std::mem::replace(&mut chapter.body, body))
+    }
+
+    pub fn rename_chapter(&self, id: &str, title: &str) -> Result<(), String> {
+        let title = required(title, "请填写章节名称")?;
+        self.change_chapter(id, |chapter| chapter.title = title)
+    }
+
+    pub fn place_chapter(&self, id: &str, event_id: Option<String>) -> Result<(), String> {
+        self.change_chapter(id, |chapter| chapter.event_id = event_id)
+    }
+
+    fn change_chapter<T>(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut Chapter) -> T,
+    ) -> Result<T, String> {
+        self.write(|connection| {
+            let repository = ChapterRepository::new(connection);
+            let mut chapter = repository
+                .get(id)?
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            let result = change(&mut chapter);
+            repository.save(&chapter)?;
+            Ok(result)
+        })
+    }
+
+    pub fn arrange_chapter(&self, id: &str, before: Option<&str>) -> Result<(), String> {
+        self.write(|connection| arrange_chapter(connection, id, before))
+    }
+
+    pub fn delete_chapter(&self, id: &str) -> Result<(), String> {
+        self.write(|connection| ChapterRepository::new(connection).set_deleted(id, true))
+    }
+
+    pub fn restore_chapter(&self, id: &str) -> Result<(), String> {
+        self.write(|connection| ChapterRepository::new(connection).set_deleted(id, false))
+    }
+
+    /// 检查这一章会发送多少内容；启用语义搜索时还可能多带几条资料。
+    pub fn chapter_scope(&self, id: &str) -> Result<CheckScope, String> {
+        self.read(|connection| {
+            let chapter = ChapterRepository::new(connection)
+                .get(id)?
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            let library = load_project_snapshot(connection, &chapter.project_id)?;
+            let materials = Materials::new(connection, &chapter.project_id, &library)?;
+            Ok(check_scope(&materials, &chapter))
+        })
+    }
+
+    pub fn searches_by_meaning(&self) -> bool {
+        matches!(self.gateway.embedding_model(), Ok(Some(_)))
+    }
+
+    /// 都保留时要写原因。
+    pub fn settle_finding(
+        &self,
+        id: &str,
+        resolution: Resolution,
+        reason: &str,
+    ) -> Result<(), String> {
+        let reason = if resolution == Resolution::Kept {
+            required(reason, "请写下保留的原因")?
+        } else {
+            String::new()
+        };
+        self.write(|connection| ChapterRepository::new(connection).settle(id, resolution, &reason))
     }
 
     // ---- 提示词模板 ----
@@ -990,5 +1194,24 @@ fn required(value: &str, message: &str) -> Result<String, String> {
     match value.trim() {
         "" => Err(message.into()),
         value => Ok(value.into()),
+    }
+}
+
+/// 每个来源的名称和内容块。任何一个文件读不了就都不读。
+fn read_source(source: ImportSource) -> Result<Vec<(String, Vec<Value>)>, String> {
+    match source {
+        ImportSource::Text(text) => Ok(vec![("粘贴的文字".to_string(), read_pasted(&text))]),
+        ImportSource::Files(paths) => paths
+            .iter()
+            .map(|path| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let blocks = fs::read(path)
+                    .map_err(|error| error.to_string())
+                    .and_then(|bytes| read_document(path, &bytes))
+                    .map_err(|error| format!("「{name}」没有导入：{error}"))?;
+                let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+                Ok((stem.into_owned(), blocks))
+            })
+            .collect(),
     }
 }

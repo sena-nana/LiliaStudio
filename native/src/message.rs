@@ -2,7 +2,7 @@ use std::{borrow::Cow, path::PathBuf};
 
 use ameya_core::{
     ai::settings::AiProviderKind,
-    domain::{object_ref::ObjectRef, relation::EntityRef},
+    domain::{chapter::Resolution, object_ref::ObjectRef, relation::EntityRef},
     services::{
         batch::{BatchChange, BatchUndo},
         history::ObjectEdit,
@@ -43,6 +43,41 @@ pub enum Msg {
     UndoBatch(BatchUndo),
     /// 在检查页处理一个问题，后一项是要做的修改。
     Resolve(EntityRef, BatchChange),
+    /// 添加章节，或者修改已有的一章。
+    EditChapter(Option<String>),
+    CloseChapterDialog,
+    PickChapters,
+    /// 修改已有的一章时，正文为空表示不换。
+    SaveChapter(Option<ImportSource>),
+    SetChapterBody {
+        id: String,
+        body: String,
+    },
+    OpenChapter(String),
+    CloseChapter,
+    PlaceChapter {
+        id: String,
+        event: Option<String>,
+    },
+    ArrangeChapter {
+        id: String,
+        before: Option<String>,
+    },
+    DeleteChapter(String),
+    RestoreChapter(String),
+    /// 说明要发送什么，确认后才检查。
+    AskCheck(String),
+    CheckChapter {
+        provider: AiProviderKind,
+        chapter: String,
+        title: String,
+    },
+    ShowFinding(String),
+    SettleFinding {
+        id: String,
+        resolution: Resolution,
+        reason: String,
+    },
     KeepIssue {
         key: String,
         reason: String,
@@ -193,6 +228,7 @@ impl Msg {
                 | Self::Jot(_)
                 | Self::UndoNote(_)
                 | Self::Resolve(..)
+                | Self::SettleFinding { .. }
                 | Self::RestoreVersion(_)
                 | Self::RestoreBackup(_)
                 | Self::CloseWindow

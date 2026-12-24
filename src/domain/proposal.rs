@@ -126,6 +126,16 @@ impl<'a> ProposalRepository<'a> {
         proposals
     }
 
+    pub fn list_dismissed(&self, project_id: &str) -> rusqlite::Result<Vec<ProposalContent>> {
+        let mut statement = self.connection.prepare(
+            "SELECT content_json FROM proposals WHERE project_id = ?1 AND status = 'dismissed'",
+        )?;
+        let contents = statement
+            .query_map([project_id], |row| decode_json(row.get(0)?, 0))?
+            .collect();
+        contents
+    }
+
     pub fn save_content(&self, id: &str, content: &ProposalContent) -> rusqlite::Result<()> {
         self.connection.execute(
             "UPDATE proposals SET content_json = ?2 WHERE id = ?1",

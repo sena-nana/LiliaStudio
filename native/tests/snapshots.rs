@@ -234,6 +234,57 @@ fn imports_dark() {
     imports(ThemePreference::Dark, "dark");
 }
 
+fn chapters(theme: ThemePreference, tag: &str) {
+    let mut bench = Bench::with_ai(theme);
+    bench.click("检查");
+    shot(&mut bench, tag, "audit-tabs");
+    bench.click("章节");
+    shot(&mut bench, tag, "chapters");
+    bench.click("添加章节");
+    shot(&mut bench, tag, "chapter-add");
+    bench.fill(
+        "正文",
+        "第二章 账册\n塞拉翻开账册。\n第三章 冻港\n海面结了冰。",
+    );
+    bench.click_last("添加");
+    bench.click("第一章 封港之前");
+    shot(&mut bench, tag, "chapter-unchecked");
+    bench.click_last("检查");
+    shot(&mut bench, tag, "chapter-confirm");
+    bench.click("发送并检查");
+    bench.wait("检查结束", |bench| bench.sees("改正文"));
+    shot(&mut bench, tag, "chapter-finding");
+    bench.click("都保留");
+    shot(&mut bench, tag, "chapter-keep");
+    bench.fill("保留的原因", "他在违抗命令");
+    bench.click("保留");
+    bench.click("改正文");
+    shot(&mut bench, tag, "chapter-settled");
+    bench.click_in("有矛盾的一段", (240.0, 15.0));
+    bench.click("重新处理");
+    bench.click("改设定");
+    bench.write("目标", "重新掌管城墙");
+    bench.click("检查");
+    shot(&mut bench, tag, "chapter-outdated");
+    bench.ui().chapter_open.set(None);
+    shot(&mut bench, tag, "chapters-checked");
+    bench.press("k", true);
+    bench.type_text("灰鸦");
+    shot(&mut bench, tag, "search-chapter");
+}
+
+#[test]
+#[ignore = "生成供人工检查的截图"]
+fn chapters_light() {
+    chapters(ThemePreference::Light, "light");
+}
+
+#[test]
+#[ignore = "生成供人工检查的截图"]
+fn chapters_dark() {
+    chapters(ThemePreference::Dark, "dark");
+}
+
 fn lookups(theme: ThemePreference, tag: &str) {
     let mut bench = Bench::with_ai(theme);
     bench.click("角色");

@@ -1,6 +1,8 @@
 pub mod assistant;
 pub mod audit;
 pub mod batch;
+pub mod chapter_check;
+pub mod chapters;
 pub mod documents;
 pub mod extraction;
 pub mod history;

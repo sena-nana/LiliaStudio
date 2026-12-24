@@ -74,6 +74,11 @@ pub enum JobInput {
         source: String,
         proposals: Vec<String>,
     },
+    /// 核对一章正文与设定。
+    ChapterCheck {
+        chapter: String,
+        title: String,
+    },
 }
 
 impl JobInput {
@@ -83,6 +88,7 @@ impl JobInput {
             Self::Simulation { .. } => "simulation",
             Self::EmbeddingIndex => "embeddingIndex",
             Self::ImportExtract { .. } => "importExtract",
+            Self::ChapterCheck { .. } => "chapterCheck",
         }
     }
 
@@ -92,6 +98,7 @@ impl JobInput {
             Self::Simulation { scenario, .. } => scenario.trim().to_string(),
             Self::EmbeddingIndex => "重建向量索引".into(),
             Self::ImportExtract { source, .. } => format!("识别「{source}」"),
+            Self::ChapterCheck { title, .. } => format!("检查「{title}」"),
         }
     }
 }

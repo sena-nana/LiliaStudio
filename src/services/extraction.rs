@@ -116,13 +116,7 @@ impl ExtractionBatch {
 
     /// 识别出类型的条目及其新内容；编号或类型对不上的略过。
     pub fn read(&self, answer: &str) -> Result<Vec<(String, ProposalContent)>, String> {
-        let unreadable = || "返回的内容不是要求的格式".to_string();
-        let start = answer.find('[').ok_or_else(unreadable)?;
-        let end = answer.rfind(']').ok_or_else(unreadable)?;
-        let items: Vec<serde_json::Value> =
-            serde_json::from_str(answer.get(start..=end).ok_or_else(unreadable)?)
-                .map_err(|_| unreadable())?;
-        Ok(items
+        Ok(json_items(answer)?
             .into_iter()
             .filter_map(|item| serde_json::from_value::<Recognized>(item).ok())
             .filter_map(|item| {
@@ -134,8 +128,17 @@ impl ExtractionBatch {
     }
 }
 
-fn recognized(content: &ProposalContent, item: Recognized) -> Option<ProposalContent> {
-    let (entity_type, entry_type) = match item.r#type.as_deref()?.trim() {
+/// 回答里的 JSON 数组，前后多写的话略过。
+pub(super) fn json_items(answer: &str) -> Result<Vec<serde_json::Value>, String> {
+    let unreadable = || "返回的内容不是要求的格式".to_string();
+    let start = answer.find('[').ok_or_else(unreadable)?;
+    let end = answer.rfind(']').ok_or_else(unreadable)?;
+    serde_json::from_str(answer.get(start..=end).ok_or_else(unreadable)?).map_err(|_| unreadable())
+}
+
+/// 类型的名称对应的对象类型和词条类型。
+pub(super) fn entity_kind(label: &str) -> Option<(&'static str, &'static str)> {
+    Some(match label.trim() {
         "角色" => ("character", ""),
         "事件" => ("event", ""),
         "地点" => ("entry", "地点"),
@@ -143,7 +146,11 @@ fn recognized(content: &ProposalContent, item: Recognized) -> Option<ProposalCon
         "物品" => ("entry", "物品"),
         "设定" => ("entry", "设定"),
         _ => return None,
-    };
+    })
+}
+
+fn recognized(content: &ProposalContent, item: Recognized) -> Option<ProposalContent> {
+    let (entity_type, entry_type) = entity_kind(item.r#type.as_deref()?)?;
     let original = original(content);
     let quoted = |value: Option<String>| {
         value

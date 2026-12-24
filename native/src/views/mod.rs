@@ -2,6 +2,7 @@
 
 mod assistant;
 mod audit;
+mod chapters;
 mod dialogs;
 mod experience;
 mod graph;
@@ -36,10 +37,10 @@ use nana_ui::{
             DesktopShellElExt, El, EntityRef, IntoProp, IntoView, NodeRef, SettingsRowElExt,
             Signal, StorePath, Writable,
         },
-        ActionMenu, Activate, Button, Card, DesktopShell, Dialog, FormField, Icon, IconButton,
-        Icons, LengthSpec, ListItem, ModalInitialFocus, NodeStyle, RowToolsRest, ScrollAxes,
-        ScrollView, SearchDropdown, SearchDropdownOption, SelectChanged, SelectOption,
-        SemanticColorRole, SettingsRow, Stack, Text, TextArea, WorkspaceModel,
+        ActionMenu, ActionMenuItem, Activate, Button, Card, DesktopShell, Dialog, FormField, Icon,
+        IconButton, Icons, LengthSpec, ListItem, ModalInitialFocus, NodeStyle, RowToolsRest,
+        ScrollAxes, ScrollView, SearchDropdown, SearchDropdownOption, SelectChanged, SelectOption,
+        SemanticColorRole, SettingsRow, Stack, Text, TextArea, ViewContext, WorkspaceModel,
     },
     theme::{ElevationRole, RadiusTier, SpacingStep, TextWeight, TypeRole},
     widgets::{Breadcrumb, BreadcrumbEvent},
@@ -650,7 +651,37 @@ fn picker(
     options: impl Fn() -> Vec<SelectOption> + Send + 'static,
     value: Signal<Option<Arc<str>>>,
 ) -> impl IntoView {
+    choice_menu(
+        name,
+        icon,
+        options,
+        move || value.get(),
+        move |chosen, _| value.set(Some(chosen)),
+    )
+}
+
+/// 外观和 [`picker`] 相同，选中后发出消息。
+fn value_menu(
+    name: &'static str,
+    icon: Icon,
+    options: impl Fn() -> Vec<SelectOption> + Send + 'static,
+    value: impl Fn() -> Option<Arc<str>> + Send + 'static,
+    message: impl Fn(Arc<str>) -> Msg + Clone + Send + 'static,
+) -> impl IntoView {
+    choice_menu(name, icon, options, value, move |chosen, cx| {
+        cx.dispatch_program_all(message(chosen));
+    })
+}
+
+fn choice_menu(
+    name: &'static str,
+    icon: Icon,
+    options: impl Fn() -> Vec<SelectOption> + Send + 'static,
+    value: impl Fn() -> Option<Arc<str>> + Send + 'static,
+    choose: impl Fn(Arc<str>, &mut ViewContext<'_, ActionMenuItem>) + Clone + Send + 'static,
+) -> impl IntoView {
     let options = computed(options);
+    let value = computed(value);
     let label = computed(move || {
         let value = value.get();
         options.with(|options| {
@@ -672,9 +703,10 @@ fn picker(
         |option| (option.value.clone(), option.label.clone()),
         move |option| {
             let (current, chosen) = (option.value.clone(), option.value);
+            let choose = choose.clone();
             action_menu_item(option.label)
                 .active(move || value.with(|value| value.as_ref() == Some(&current)))
-                .on(move |_: &Activate| value.set(Some(chosen.clone())))
+                .on_cx(move |_, _: &Activate, cx| choose(chosen.clone(), cx))
         },
     ))
 }

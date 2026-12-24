@@ -30,6 +30,7 @@ pub fn layer(ui: Ui) -> impl IntoView {
         super::note::dialog(ui),
         project(ui),
         import(ui),
+        super::chapters::dialog(ui),
         confirming(ui),
     ))
 }

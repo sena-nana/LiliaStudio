@@ -17,6 +17,7 @@ use ameya_core::{
     },
     services::{
         audit::AuditIssue,
+        chapters::ChapterReview,
         history::ObjectVersion,
         jobs::{AiJob, AiJobLog},
         library::LibraryProjectSnapshot,
@@ -252,12 +253,15 @@ pub enum Docked {
     Object(Panel, EntityRef),
     Node(EntityRef),
     Job(String),
+    /// 章节里的一处矛盾。
+    Finding(String),
     Template,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuditTab {
     Problems,
+    Chapters,
     Proposals,
 }
 
@@ -443,6 +447,17 @@ pub struct Ui {
     /// 等待确认的内容，按来源和原文顺序排列。
     pub proposals: Signal<Vec<Proposal>>,
     pub proposal_open: Signal<Option<String>>,
+    /// 按先后排列的章节和检查结果。
+    pub chapters: Signal<Vec<ChapterReview>>,
+    pub chapter_open: Signal<Option<String>>,
+    /// 右侧正在说明的一处。
+    pub finding: Signal<Option<String>>,
+    pub gone_open: Signal<bool>,
+    pub chapter_dialog: Signal<bool>,
+    /// 正在修改的章节；为空时是添加。
+    pub chapter_edited: Signal<Option<String>>,
+    pub chapter_name: Signal<String>,
+    pub chapter_text: Signal<String>,
     pub import_dialog: Signal<bool>,
     pub import_text: Signal<String>,
 
@@ -577,6 +592,14 @@ impl Ui {
             audit_tab: signal(AuditTab::Problems),
             proposals: signal(Vec::new()),
             proposal_open: signal(None),
+            chapters: signal(Vec::new()),
+            chapter_open: signal(None),
+            finding: signal(None),
+            gone_open: signal(false),
+            chapter_dialog: signal(false),
+            chapter_edited: signal(None),
+            chapter_name: signal(String::new()),
+            chapter_text: signal(String::new()),
             import_dialog: signal(false),
             import_text: signal(String::new()),
             recent: signal(Vec::new()),
@@ -746,8 +769,43 @@ impl Ui {
                     .with(|jobs| jobs.iter().any(|job| job.id == id))
                     .then_some(Docked::Job(id))
             }
+            Area::Audit if self.audit_tab.get() == AuditTab::Chapters => {
+                let open = self.chapter_open.get()?;
+                let finding = self.finding.get()?;
+                self.chapters
+                    .with(|chapters| {
+                        chapters
+                            .iter()
+                            .filter(|review| review.chapter.id == open)
+                            .flat_map(|review| &review.findings)
+                            .any(|item| item.id == finding)
+                    })
+                    .then_some(Docked::Finding(finding))
+            }
             _ => None,
         }
+    }
+
+    /// 正在看的这处之后、还没处理的下一处，到底后从头找。
+    pub fn next_finding(&self) -> Option<String> {
+        let open = self.chapter_open.get()?;
+        let current = self.finding.get();
+        self.chapters.with(|chapters| {
+            let review = chapters.iter().find(|review| review.chapter.id == open)?;
+            let at = review
+                .findings
+                .iter()
+                .position(|finding| Some(&finding.id) == current.as_ref())
+                .map_or(0, |at| at + 1);
+            let waiting: Vec<_> = review.open().map(|finding| &finding.id).collect();
+            let (before, after) = review.findings.split_at(at);
+            after
+                .iter()
+                .chain(before)
+                .map(|finding| &finding.id)
+                .find(|id| waiting.contains(id))
+                .cloned()
+        })
     }
 
     /// 档案里正在写的名称，保存前也能在界面上辨认当前对象。
@@ -1182,6 +1240,7 @@ pub fn job_type(slug: &str) -> &'static str {
         "simulation" => "推演",
         "embeddingIndex" => "向量索引",
         "importExtract" => "识别设定",
+        "chapterCheck" => "检查章节",
         _ => "任务",
     }
 }

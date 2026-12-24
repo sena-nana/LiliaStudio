@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::{
     axiom::{Axiom, AxiomDraft, AxiomRepository},
+    chapter::{Chapter, ChapterCheck, ChapterRepository, Finding},
     character::{Character, CharacterDraft, CharacterRepository},
     check_waiver::{CheckWaiver, CheckWaiverRepository},
     entry::{Entry, EntryDraft, EntryRepository},
@@ -46,6 +47,11 @@ pub struct ProjectArchive {
     /// 版本 5 新增：事件带来的变化。
     #[serde(default)]
     pub changes: Vec<StateChange>,
+    /// 版本 6 新增：章节和检查出的矛盾。
+    #[serde(default)]
+    pub chapters: Vec<Chapter>,
+    #[serde(default)]
+    pub findings: Vec<Finding>,
 }
 
 /// 旧归档里的特质数值记录。
@@ -92,7 +98,7 @@ pub struct ArchivedWaiver {
     pub reason: String,
 }
 
-pub const ARCHIVE_VERSION: u32 = 5;
+pub const ARCHIVE_VERSION: u32 = 6;
 
 impl ProjectArchive {
     pub fn parse(json: &str) -> Result<Self, String> {
@@ -145,6 +151,8 @@ pub fn export_project(
             .into_iter()
             .filter(|reference| reference.field != MENTION_FIELD)
             .collect(),
+        chapters: ChapterRepository::new(connection).list_project(project_id)?,
+        findings: ChapterRepository::new(connection).findings(project_id)?,
         waivers: audit_snapshot(&load_project_snapshot(connection, project_id)?)
             .into_iter()
             .filter_map(|issue| {
@@ -379,6 +387,14 @@ pub fn import_project(
         id_map.insert(entity_key("relation", &old_id), created.id);
     }
 
+    import_chapters(
+        connection,
+        &project.id,
+        archive.chapters,
+        archive.findings,
+        &id_map,
+    )?;
+
     if !archive.waivers.is_empty() {
         let ids: HashMap<_, _> = id_map
             .iter()
@@ -408,6 +424,54 @@ pub fn import_project(
     }
 
     Ok(ImportedProject { project })
+}
+
+/// 依据的对象不在归档里时发现照样保留，只是打不开它。
+fn import_chapters(
+    connection: &Connection,
+    project_id: &str,
+    chapters: Vec<Chapter>,
+    findings: Vec<Finding>,
+    id_map: &HashMap<String, String>,
+) -> rusqlite::Result<()> {
+    let repository = ChapterRepository::new(connection);
+    let event = |id: Option<String>| id_map.get(&entity_key("event", &id?)).cloned();
+    let entity = |entity: EntityRef| remap_entity_ref(entity.clone(), id_map).unwrap_or(entity);
+    for chapter in chapters {
+        let event_id = event(chapter.event_id);
+        let id = repository.create(
+            project_id,
+            &chapter.title,
+            &chapter.body,
+            event_id.as_deref(),
+        )?;
+        let own: Vec<_> = findings
+            .iter()
+            .filter(|finding| finding.chapter_id == chapter.id)
+            .map(|finding| Finding {
+                id: String::new(),
+                entity: entity(finding.entity.clone()),
+                ..finding.clone()
+            })
+            .collect();
+        repository.replace_findings(&id, &own)?;
+        if let (Some(check), Some(mut created)) = (chapter.check, repository.get(&id)?) {
+            created.check = Some(ChapterCheck {
+                event_id: event(check.event_id),
+                sources: check
+                    .sources
+                    .into_iter()
+                    .map(|mut source| {
+                        source.entity = entity(source.entity);
+                        source
+                    })
+                    .collect(),
+                ..check
+            });
+            repository.save(&created)?;
+        }
+    }
+    Ok(())
 }
 
 fn remap_entity_ref(entity_ref: EntityRef, id_map: &HashMap<String, String>) -> Option<EntityRef> {

@@ -21,8 +21,8 @@ use nana_ui::{
 };
 
 use super::{
-    action, body, centered, group_block, proposals, reading_column, reading_style, reading_title,
-    row_action, strong, switcher, tab, typed, Msg,
+    action, body, centered, chapters, group_block, proposals, quiet, reading_column, reading_style,
+    reading_title, row_action, strong, switcher, tab, typed, Msg,
 };
 use crate::ui::{send, AuditTab, Ui};
 
@@ -30,39 +30,48 @@ use crate::ui::{send, AuditTab, Ui};
 const CLAIM_CHARS: usize = 12;
 
 pub fn page(ui: Ui) -> impl IntoView {
-    let current = computed(move || {
-        if ui.proposals.with(Vec::is_empty) {
-            AuditTab::Problems
-        } else {
-            ui.audit_tab.get()
-        }
+    let current = computed(move || match ui.audit_tab.get() {
+        AuditTab::Proposals if ui.proposals.with(Vec::is_empty) => AuditTab::Problems,
+        tab => tab,
     });
     dynamic(current, move |tab| match tab {
         AuditTab::Problems => problems(ui).into_any(),
+        AuditTab::Chapters => chapters::page(ui).into_any(),
         AuditTab::Proposals => proposals::page(ui).into_any(),
     })
 }
 
 /// 只有一类内容时不显示。
 pub fn tabs(ui: Ui) -> impl IntoView {
-    when(
-        move || ui.proposals.with(|proposals| !proposals.is_empty()),
-        move || {
-            switcher(
-                "检查",
-                [
-                    tab(AuditTab::Problems, tabler::SHIELD_CHECK, "问题"),
-                    tab(AuditTab::Proposals, tabler::CHECKLIST, "待确认"),
-                ],
-                ui.audit_tab,
-                move |tab| ui.audit_tab.set(tab),
-            )
-        },
-    )
+    let shown = computed(move || {
+        let chapters = ui.chapters.with(|chapters| !chapters.is_empty())
+            || ui.audit_tab.get() == AuditTab::Chapters;
+        let proposals = ui.proposals.with(|proposals| !proposals.is_empty());
+        (chapters, proposals)
+    });
+    dynamic(shown, move |(chapters, proposals)| {
+        let tabs: Vec<_> = [
+            Some(tab(AuditTab::Problems, tabler::SHIELD_CHECK, "问题")),
+            chapters.then(|| tab(AuditTab::Chapters, tabler::BOOK_2, "章节")),
+            proposals.then(|| tab(AuditTab::Proposals, tabler::CHECKLIST, "待确认")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (tabs.len() > 1).then(|| {
+            switcher("检查", tabs, ui.audit_tab, move |tab| {
+                ui.audit_tab.set(tab)
+            })
+        })
+    })
 }
 
 fn problems(ui: Ui) -> impl IntoView {
-    let empty = move || ui.issues.with(Vec::is_empty) && ui.proposals.with(Vec::is_empty);
+    let empty = move || {
+        ui.issues.with(Vec::is_empty)
+            && ui.proposals.with(Vec::is_empty)
+            && ui.chapters.with(Vec::is_empty)
+    };
     column().css(css! { width: 100%; height: 100%; }).children((
         when(empty, || {
             centered(
@@ -70,7 +79,8 @@ fn problems(ui: Ui) -> impl IntoView {
                     .message(Some(Arc::from(
                         "规则冲突、断开的引用和未补全的设定会出现在这里，保存后立即重新检查。",
                     )))
-                    .icon(tabler::SHIELD_CHECK),
+                    .icon(tabler::SHIELD_CHECK)
+                    .action(action("检查写好的正文", Msg::EditChapter(None))),
             )
         }),
         when(move || !empty(), move || content(ui)).grow(),
@@ -104,7 +114,16 @@ fn content(ui: Ui) -> impl IntoView {
         })
     });
     reading_column((
-        reading_title("检查", tabs(ui)),
+        reading_title(
+            "检查",
+            (
+                tabs(ui),
+                when(
+                    move || ui.chapters.with(Vec::is_empty),
+                    || quiet("检查写好的正文", Msg::EditChapter(None)),
+                ),
+            ),
+        ),
         when(
             move || problems.with(Vec::is_empty),
             || {
@@ -213,7 +232,12 @@ fn solve(ui: Ui, issue: &AuditIssue) -> impl IntoView {
     let issue = issue.clone();
     dynamic(ui.keeping, move |keeping| {
         if *keeping {
-            keep_form(ui, issue.key.clone()).into_any()
+            let key = issue.key.clone();
+            keep_form(ui, move |reason| Msg::KeepIssue {
+                key: key.clone(),
+                reason,
+            })
+            .into_any()
         } else {
             remedies(ui, &issue).into_any()
         }
@@ -263,7 +287,8 @@ fn remedies(ui: Ui, issue: &AuditIssue) -> impl IntoView {
         .children(buttons)
 }
 
-fn keep_form(ui: Ui, key: String) -> impl IntoView {
+/// 写下保留的原因，`keep` 得到写好的原因。
+pub fn keep_form(ui: Ui, keep: impl Fn(String) -> Msg + Clone + Send + 'static) -> impl IntoView {
     let input = node_ref();
     on_mount(move |cx| {
         let Some(id) = input.get_untracked() else {
@@ -273,15 +298,12 @@ fn keep_form(ui: Ui, key: String) -> impl IntoView {
             let _ = cx.focus_node(document, id);
         }
     });
-    let submit = move || Msg::KeepIssue {
-        key: key.clone(),
-        reason: ui.keep_reason.get_untracked(),
-    };
+    let submit = move || keep(ui.keep_reason.get_untracked());
     let confirm = submit.clone();
     row()
-        .css(css! { width: 100%; gap: theme(space-sm); align-items: center; })
+        .css(css! { width: 100%; gap: theme(space-sm); flex-wrap: wrap; justify-content: flex-end; align-items: center; })
         .children((
-            column().css(css! { flex-grow: 1; min-width: 0; }).children(
+            column().css(css! { flex-grow: 1; min-width: 240px; }).children(
                 text_input()
                     .label(Some(Arc::from("保留的原因")))
                     .placeholder(Arc::from("为什么都保留，例如：账册是伪造的"))

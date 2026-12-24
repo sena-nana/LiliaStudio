@@ -6,7 +6,7 @@ use nana_ui::{
     runtime::Icons,
 };
 
-use super::{assistant, graph, history, scroll, section, settings, tool, Msg};
+use super::{assistant, chapters, graph, history, scroll, section, settings, tool, Msg};
 use crate::ui::{Docked, Panel, Ui};
 
 pub fn panel(ui: Ui) -> impl IntoView {
@@ -39,6 +39,7 @@ fn name(docked: &Docked) -> String {
         Docked::Object(Panel::Assistant, _) => "助手",
         Docked::Node(_) => "对象",
         Docked::Job(_) => "任务",
+        Docked::Finding(_) => "与设定矛盾",
         Docked::Template => "编辑模板",
     }
     .into()
@@ -50,6 +51,7 @@ fn content(ui: Ui, docked: Docked) -> impl IntoView {
         Docked::Object(Panel::History, _) => sections(history::history(ui)).into_any(),
         Docked::Node(entity) => sections(graph::node(ui, entity)).into_any(),
         Docked::Job(id) => sections(assistant::job(ui, id)).into_any(),
+        Docked::Finding(id) => sections(chapters::finding(ui, id)).into_any(),
         Docked::Template => settings::template_editor(ui).into_any(),
     }
 }

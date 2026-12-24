@@ -2,7 +2,7 @@
 
 use ameya_core::{
     domain::relation::EntityRef,
-    services::{library::LibraryProjectSnapshot, search::SearchResult},
+    services::{chapters::ChapterReview, library::LibraryProjectSnapshot, search::SearchResult},
 };
 
 use crate::{
@@ -12,10 +12,12 @@ use crate::{
 
 const OBJECT_LIMIT: usize = 12;
 const RECENT_LIMIT: usize = 8;
+const CHAPTER_LIMIT: usize = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Target {
     Object(EntityRef),
+    Chapter(String),
     Command(String),
 }
 
@@ -54,6 +56,12 @@ fn commands() -> Vec<(String, String, Option<&'static str>, Msg)> {
             None,
             Msg::OpenImport,
         ),
+        (
+            "chapter.add".into(),
+            "添加章节".into(),
+            None,
+            Msg::EditChapter(None),
+        ),
     ];
     for (index, area) in Area::LENSES.into_iter().enumerate() {
         commands.push((
@@ -85,6 +93,7 @@ fn commands() -> Vec<(String, String, Option<&'static str>, Msg)> {
 pub fn message(target: &Target) -> Option<Msg> {
     match target {
         Target::Object(entity) => Some(Msg::Open(entity.clone())),
+        Target::Chapter(id) => Some(Msg::OpenChapter(id.clone())),
         Target::Command(id) => commands()
             .into_iter()
             .find(|(command, ..)| command == id)
@@ -137,6 +146,33 @@ pub fn objects_found(
         }
     }
     found
+}
+
+/// 标题或正文里写到的章节，标题命中在前。
+pub fn chapters_found(query: &str, chapters: &[ChapterReview]) -> Vec<Found> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let (titles, texts): (Vec<_>, Vec<_>) = chapters
+        .iter()
+        .map(|review| &review.chapter)
+        .filter(|chapter| {
+            [&chapter.title, &chapter.body]
+                .into_iter()
+                .any(|text| text.to_lowercase().contains(&query))
+        })
+        .partition(|chapter| chapter.title.to_lowercase().contains(&query));
+    titles
+        .into_iter()
+        .chain(texts)
+        .take(CHAPTER_LIMIT)
+        .map(|chapter| Found {
+            target: Target::Chapter(chapter.id.clone()),
+            label: chapter.title.clone(),
+            hint: Some("章节"),
+        })
+        .collect()
 }
 
 pub fn commands_found(query: &str) -> Vec<Found> {

@@ -3,7 +3,10 @@
 mod support;
 
 use ameya_core::{domain::entry_rich_text::entry_rich_text_to_plain_text, studio::ThemePreference};
-use ameya_nana::{palette::objects_found, ui::objects};
+use ameya_nana::{
+    palette::objects_found,
+    ui::{objects, Area},
+};
 use nana_ui::{
     platform::{WindowEvent, WindowId},
     runtime::view::StorePath,
@@ -1232,4 +1235,124 @@ fn summary(bench: &Bench, title: &str) -> String {
     let rows = objects(&bench.stored());
     let row = rows.into_iter().find(|row| row.title == title);
     row.unwrap().summary
+}
+
+// ---- 章节 ----
+
+const SUSPENDED: &str = "罗恩这时已经被停职，不能再指挥守夜人。";
+const FROZEN: &str = "隆冬时银港封冻，粮船进不了港。";
+
+fn checked_chapter(theme: ThemePreference) -> Bench {
+    let mut bench = Bench::with_ai(theme);
+    bench.click("检查");
+    bench.click("章节");
+    bench.click("第一章 封港之前");
+    bench.click_last("检查");
+    bench.click("发送并检查");
+    bench.wait("检查结束", |bench| bench.sees(SUSPENDED));
+    bench
+}
+
+#[test]
+fn a_chapter_check_explains_one_conflict_at_a_time() {
+    let mut bench = Bench::with_ai(ThemePreference::Light);
+    bench.click("检查");
+    bench.click("章节");
+    bench.assert_sees("还没检查。");
+    bench.click("第一章 封港之前");
+    bench.click_last("检查");
+    let sending = bench.ui().confirmation.get_untracked().unwrap().detail;
+    assert!(sending.contains("字正文和"), "{sending}");
+    bench.click("取消");
+    assert!(bench.ui().jobs.with(Vec::is_empty));
+    bench.click_last("检查");
+    bench.click("发送并检查");
+    bench.wait("检查结束", |bench| bench.sees(SUSPENDED));
+
+    bench.assert_sees("「罗恩」里写着：被停职，拒绝作证。");
+    assert!(!bench.sees(FROZEN), "一次只说明一处");
+    assert!(!bench.sees("塞拉不识字"), "捏造的依据不显示");
+    bench.click("下一处");
+    bench.assert_sees(FROZEN);
+    // 点正文里的原句切换过去。
+    bench.click_in("有矛盾的一段", (240.0, 15.0));
+    bench.assert_sees(SUSPENDED);
+
+    bench.click("都保留");
+    bench.fill("保留的原因", "他在违抗命令");
+    bench.click("保留");
+    bench.assert_sees(FROZEN);
+    bench.click("改正文");
+    bench.assert_sees("你决定改正文。");
+    assert!(!bench.sees("下一处"));
+    bench.click("北境纪事");
+    bench.press("Escape", false);
+    bench.click("关闭面板");
+    assert!(!bench.sees("你决定改正文。"));
+
+    bench.click_last("检查");
+    bench.press("Escape", false);
+    bench.ui().chapter_open.set(None);
+    bench.settle();
+    bench.assert_sees("矛盾都处理过了。");
+    bench.click("待确认");
+    bench.assert_sees("灰鸦驿站");
+}
+
+#[test]
+fn changing_the_setting_marks_the_chapter() {
+    let mut bench = checked_chapter(ThemePreference::Light);
+    bench.click("改设定");
+    assert_eq!(bench.ui().area.get_untracked(), Area::Library);
+    bench.write("目标", "重新掌管城墙");
+    bench.click("检查");
+    bench.assert_sees("设定已变：「罗恩」在检查后改过，建议重新检查。");
+    bench.assert_sees("你决定改设定。");
+}
+
+#[test]
+fn chapters_are_split_replaced_and_deleted() {
+    let mut bench = checked_chapter(ThemePreference::Light);
+    let body = bench.ui().chapters.get_untracked()[0].chapter.body.clone();
+    bench.click("更多操作");
+    bench.click("改名或替换正文…");
+    bench.fill("名称", "第一章 码头");
+    bench.fill("正文", &body.replace("三艘粮船刚刚靠岸", "码头空无一人"));
+    bench.click("保存");
+    bench.assert_sees("第一章 码头");
+    bench.assert_sees("结果可能过时");
+    bench.click("已不在正文中");
+    bench.assert_sees("“三艘粮船刚刚靠岸”");
+    bench.click("撤销");
+    assert!(!bench.sees("已不在正文中"));
+
+    bench.click("更多操作");
+    bench.click("删除这一章");
+    assert!(bench.ui().chapters.with(Vec::is_empty));
+    bench.click("撤销");
+    bench.click("添加章节");
+    bench.fill(
+        "正文",
+        "第二章 账册\n塞拉翻开账册。\n第三章 冻港\n海面结了冰。",
+    );
+    bench.click_last("添加");
+    for title in ["第一章 码头", "第二章 账册", "第三章 冻港"] {
+        bench.assert_sees(title);
+    }
+    bench.click("第三章 冻港");
+    bench.assert_sees("海面结了冰。");
+    let chapters = bench.ui().chapters.get_untracked();
+    assert!(chapters[0].chapter.event_id.is_some());
+    assert_eq!(chapters[2].chapter.event_id, chapters[0].chapter.event_id);
+}
+
+#[test]
+fn search_reads_chapters_too() {
+    let mut bench = Bench::sample();
+    bench.press("k", true);
+    bench.type_text("灰鸦驿站");
+    assert!(preview_reads(&bench, "在灰鸦驿站换了马"));
+    bench.press("Enter", false);
+    assert_eq!(bench.ui().area.get_untracked(), Area::Audit);
+    bench.assert_sees("第二天傍晚赶到银港");
 }

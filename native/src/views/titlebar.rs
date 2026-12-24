@@ -14,7 +14,7 @@ use nana_ui::{
 use super::{object, switcher, tab, untitled, Msg};
 use crate::{
     forms::Forms,
-    ui::{send, Area, AssistantTab, Kind, Panel, Ui},
+    ui::{send, Area, AssistantTab, AuditTab, Kind, Panel, Ui},
 };
 use ameya_core::domain::relation::EntityRef;
 
@@ -45,7 +45,19 @@ pub fn path(ui: Ui) -> Vec<Step> {
     };
     let mut steps = vec![step(project, None)];
     if area != Area::Library {
-        steps.push(step(area.label().into(), None));
+        let chapter = ui
+            .chapter_open
+            .get()
+            .filter(|_| area == Area::Audit && ui.audit_tab.get() == AuditTab::Chapters)
+            .and_then(|id| {
+                ui.chapters.with(|chapters| {
+                    let review = chapters.iter().find(|review| review.chapter.id == id)?;
+                    Some(review.chapter.title.clone())
+                })
+            });
+        let back = chapter.is_some().then_some(Msg::CloseChapter);
+        steps.push(step(area.label().into(), back));
+        steps.extend(chapter.map(|title| step(title, None)));
         return steps;
     }
     let shelf = ui.shelf.get();

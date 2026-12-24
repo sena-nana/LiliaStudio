@@ -108,6 +108,22 @@ pub fn mark_matches(text: &mut RichText, ranges: Vec<Range<usize>>, background: 
     }
 }
 
+/// 给与设定矛盾的原句加下划线，正在看的一处再加底色。
+pub fn mark_conflict(
+    text: &mut RichText,
+    range: Range<usize>,
+    line: [f32; 4],
+    background: Option<[f32; 4]>,
+) {
+    let mut style = RichSpanStyle::new()
+        .underline()
+        .decoration_color(PaintColor::srgb(line));
+    if let Some(background) = background {
+        style = style.background_color(PaintColor::srgb(background));
+    }
+    text.apply_span(range, &style);
+}
+
 fn mention_style(colors: MentionColors) -> RichLabelStyle {
     RichLabelStyle {
         underline: Some(colors.underline),
