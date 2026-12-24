@@ -300,3 +300,55 @@ fn ambiguous_names_and_wrong_kinds_are_not_linked() {
         .iter()
         .any(|issue| issue.title == "主语引用了已删除的对象"));
 }
+
+#[test]
+fn every_kind_of_long_text_can_mention_objects() {
+    let bench = fixture();
+    let erin = bench.character(None, "艾琳");
+    let text = serde_json::json!({"type": "doc", "content": [{
+        "type": "paragraph",
+        "content": [{"type": "text", "text": "教过"}, mention_node(&erin, "艾琳")]
+    }]})
+    .to_string();
+    let mut ron = character("罗恩", &bench.project);
+    ron.summary = text.clone();
+    bench.studio.save_character(None, ron, &[]).unwrap();
+    bench
+        .studio
+        .save_axiom(
+            None,
+            AxiomDraft {
+                project_id: bench.project.clone(),
+                subject: "守夜人".into(),
+                predicate: String::new(),
+                object: String::new(),
+                scope_time: String::new(),
+                scope_location: String::new(),
+                certainty: 1.0,
+                source_entity_type: None,
+                source_entity_id: None,
+                natural_language: text,
+                tags: vec![],
+            },
+            &[],
+        )
+        .unwrap();
+    bench.character(Some(&erin.entity_id), "艾琳娜");
+
+    let path = bench.dir.path().join("归档.json");
+    bench.studio.export_project(&bench.project, &path).unwrap();
+    let copy = bench.studio.import_project(&path).unwrap();
+    for project in [&bench.project, &copy.id] {
+        let library = bench.studio.snapshot(project).unwrap();
+        let ron = library.characters.iter().find(|item| item.name == "罗恩");
+        let erin = library.characters.iter().find(|item| item.name == "艾琳娜");
+        for document in [&ron.unwrap().summary, &library.axioms[0].natural_language] {
+            assert_eq!(entry_rich_text_to_plain_text(document), "教过艾琳娜");
+        }
+        assert_eq!(library.references.len(), 2);
+        assert!(library
+            .references
+            .iter()
+            .all(|item| item.target.entity_id == erin.unwrap().id));
+    }
+}

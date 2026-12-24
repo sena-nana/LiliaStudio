@@ -489,11 +489,11 @@ fn fields(connection: &Connection, snapshot: &ObjectSnapshot) -> rusqlite::Resul
             plain("阵营", &item.faction),
             list("别名", &item.aliases),
             list("标签", &item.tags),
-            plain("简介", &item.summary),
-            plain("动机", &item.motivations),
-            plain("目标", &item.goals),
-            plain("恐惧", &item.fears),
-            plain("外貌", &item.appearance),
+            rich("简介", &item.summary),
+            rich("动机", &item.motivations),
+            rich("目标", &item.goals),
+            rich("恐惧", &item.fears),
+            rich("外貌", &item.appearance),
         ],
         ObjectContent::Event(item, participants) => {
             let mut names = Vec::new();
@@ -524,15 +524,15 @@ fn fields(connection: &Connection, snapshot: &ObjectSnapshot) -> rusqlite::Resul
                     raw: encode_json(participants)?,
                     text: names.join("、"),
                 },
-                plain("经过", &item.description),
-                plain("结果", &item.outcome),
+                rich("经过", &item.description),
+                rich("结果", &item.outcome),
             ]
         }
         ObjectContent::Axiom(item) => vec![
             plain("主语", &item.subject),
             plain("谓语", &item.predicate),
             plain("宾语", &item.object),
-            plain("自然语言描述", &item.natural_language),
+            rich("说明", &item.natural_language),
             plain("适用时间", &item.scope_time),
             plain("适用地点", &item.scope_location),
             plain("确定度", &item.certainty.to_string()),

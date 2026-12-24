@@ -1,11 +1,12 @@
 //! 引用：正文里的以 `mention` 节点为准，字段里的由作者选定；对象改名时两处一起更新。
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::domain::{
-    entry::EntryRepository,
     entry_rich_text::rewrite_mentions,
-    object_ref::{FieldLink, LinkField, ObjectRefRepository, LINK_FIELDS, MENTION_FIELD},
+    object_ref::{
+        text_columns, FieldLink, LinkField, ObjectRefRepository, LINK_FIELDS, MENTION_FIELD,
+    },
     relation::EntityRef,
 };
 
@@ -95,37 +96,72 @@ fn write_target_title(
 }
 
 pub fn sync_mentions(connection: &Connection, source: &EntityRef) -> rusqlite::Result<()> {
-    // 目前只有词条的正文是富文本。
-    if source.entity_type != "entry" {
-        return Ok(());
-    }
-    let entries = EntryRepository::new(connection);
-    let Some(entry) = entries.get(&source.entity_id)? else {
-        return Ok(());
-    };
     let mut targets = Vec::new();
-    let mut failure = None;
-    let mut refresh = |document: &str| {
-        rewrite_mentions(document, |target, label| {
-            targets.push(target.clone());
-            let title = load_entity_title(connection, &target.entity_type, &target.entity_id)
-                .unwrap_or_else(|error| {
-                    failure = Some(error);
-                    None
-                });
-            Some((target.clone(), title.unwrap_or_else(|| label.into())))
-        })
+    let project_id = rewrite_documents(connection, source, |target, label| {
+        targets.push(target.clone());
+        let title = load_entity_title(connection, &target.entity_type, &target.entity_id)?;
+        Ok(Some((
+            target.clone(),
+            title.unwrap_or_else(|| label.into()),
+        )))
+    })?;
+    match project_id {
+        Some(project_id) => ObjectRefRepository::new(connection).replace(
+            &project_id,
+            source,
+            MENTION_FIELD,
+            &targets,
+        ),
+        None => Ok(()),
+    }
+}
+
+/// 逐个改写对象长文字里的引用，规则同 [`rewrite_mentions`]，不改变最近修改时间。
+/// 返回对象所属的项目，对象不存在时为空。
+pub fn rewrite_documents(
+    connection: &Connection,
+    source: &EntityRef,
+    mut rewrite: impl FnMut(&EntityRef, &str) -> rusqlite::Result<Option<(EntityRef, String)>>,
+) -> rusqlite::Result<Option<String>> {
+    let Some((table, columns)) = text_columns(&source.entity_type) else {
+        return Ok(None);
     };
-    let (summary, body) = (refresh(&entry.summary), refresh(&entry.body));
-    if let Some(error) = failure {
-        return Err(error);
+    let id = &source.entity_id;
+    let found = connection
+        .query_row(
+            &format!(
+                "SELECT project_id, {} FROM {table} WHERE id = ?1",
+                columns.join(", ")
+            ),
+            [id],
+            |row| {
+                let documents = (0..columns.len())
+                    .map(|index| row.get::<_, String>(index + 1))
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok((row.get::<_, String>(0)?, documents))
+            },
+        )
+        .optional()?;
+    let Some((project_id, documents)) = found else {
+        return Ok(None);
+    };
+    for (column, document) in columns.iter().zip(documents) {
+        let mut failure = None;
+        let rewritten = rewrite_mentions(&document, |target, label| {
+            rewrite(target, label).unwrap_or_else(|error| {
+                failure = Some(error);
+                Some((target.clone(), label.into()))
+            })
+        });
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        if let Some(rewritten) = rewritten {
+            connection.execute(
+                &format!("UPDATE {table} SET {column} = ?2 WHERE id = ?1"),
+                params![id, rewritten],
+            )?;
+        }
     }
-    if summary.is_some() || body.is_some() {
-        entries.set_documents(
-            &entry.id,
-            summary.as_ref().unwrap_or(&entry.summary),
-            body.as_ref().unwrap_or(&entry.body),
-        )?;
-    }
-    ObjectRefRepository::new(connection).replace(&entry.project_id, source, MENTION_FIELD, &targets)
+    Ok(Some(project_id))
 }

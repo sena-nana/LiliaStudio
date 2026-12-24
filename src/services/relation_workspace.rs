@@ -177,7 +177,7 @@ fn load_project_entities(
                 entity_id: character.id.clone(),
                 title: character.name.clone(),
                 subtitle: character.faction.clone(),
-                summary: character.summary.clone(),
+                summary: entry_rich_text_to_plain_text(&character.summary),
             },
         );
     }
@@ -189,7 +189,7 @@ fn load_project_entities(
                 entity_id: event.id.clone(),
                 title: event.title.clone(),
                 subtitle: event.time_label.clone(),
-                summary: event.description.clone(),
+                summary: entry_rich_text_to_plain_text(&event.description),
             },
         );
     }
@@ -201,7 +201,7 @@ fn load_project_entities(
                 entity_id: axiom.id.clone(),
                 title: axiom.subject.clone(),
                 subtitle: format!("{} = {}", axiom.predicate, axiom.object),
-                summary: axiom.natural_language.clone(),
+                summary: entry_rich_text_to_plain_text(&axiom.natural_language),
             },
         );
     }

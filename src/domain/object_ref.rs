@@ -43,6 +43,21 @@ const fn link_field(
     }
 }
 
+/// 对象所在的表，以及其中能写 `@` 引用的长文字列。
+/// 这些列存 TipTap 文档；没有引用和格式时也可以是纯文字。
+pub(crate) fn text_columns(entity_type: &str) -> Option<(&'static str, &'static [&'static str])> {
+    Some(match entity_type {
+        "entry" => ("entries", &["summary", "body"]),
+        "character" => (
+            "characters",
+            &["summary", "appearance", "goals", "motivations", "fears"],
+        ),
+        "event" => ("events", &["description", "outcome"]),
+        "axiom" => ("axioms", &["natural_language"]),
+        _ => return None,
+    })
+}
+
 impl LinkField {
     pub fn find(source_type: &str, name: &str) -> Option<&'static Self> {
         LINK_FIELDS

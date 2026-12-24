@@ -5,8 +5,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     domain::{
-        axiom::AxiomRepository, character::CharacterRepository, entry::EntryRepository,
-        entry_rich_text::entry_searchable_text, event::EventRepository,
+        axiom::AxiomRepository,
+        character::CharacterRepository,
+        entry::EntryRepository,
+        entry_rich_text::{entry_rich_text_to_plain_text, entry_searchable_text},
+        event::EventRepository,
     },
     services::rag::VectorMatch,
 };
@@ -85,7 +88,7 @@ pub fn search_project(
             "character",
             "characters",
             "name",
-            "summary || ' ' || goals || ' ' || motivations || ' ' || faction || ' ' || tags_json",
+            &["summary", "goals", "motivations", "faction", "tags_json"],
             &filter.project_id,
             query,
         )?;
@@ -97,7 +100,13 @@ pub fn search_project(
             "event",
             "events",
             "title",
-            "description || ' ' || time_label || ' ' || location || ' ' || outcome || ' ' || tags_json",
+            &[
+                "description",
+                "time_label",
+                "location",
+                "outcome",
+                "tags_json",
+            ],
             &filter.project_id,
             query,
         )?;
@@ -109,7 +118,7 @@ pub fn search_project(
             "axiom",
             "axioms",
             "subject",
-            "predicate || ' ' || object || ' ' || natural_language || ' ' || tags_json",
+            &["predicate", "object", "natural_language", "tags_json"],
             &filter.project_id,
             query,
         )?;
@@ -166,21 +175,28 @@ fn search_table(
     entity_type: &str,
     table: &str,
     title_column: &str,
-    body_expr: &str,
+    columns: &[&str],
     project_id: &str,
     query: &str,
 ) -> rusqlite::Result<()> {
     let sql = format!(
-        "SELECT id, {title_column}, {body_expr}
+        "SELECT id, {title_column}, {}
          FROM {table}
          WHERE project_id = ?1
-           AND deleted_at IS NULL"
+           AND deleted_at IS NULL",
+        columns.join(", ")
     );
     let mut statement = connection.prepare(&sql)?;
     let rows = statement.query_map(params![project_id], |row| {
         let title: String = row.get(1)?;
-        let body: String = row.get(2)?;
-        Ok((row.get::<_, String>(0)?, title, body))
+        let body = (0..columns.len())
+            .map(|index| {
+                Ok(entry_rich_text_to_plain_text(
+                    &row.get::<_, String>(index + 2)?,
+                ))
+            })
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((row.get::<_, String>(0)?, title, body.join(" ")))
     })?;
     for row in rows {
         let (entity_id, title, body) = row?;

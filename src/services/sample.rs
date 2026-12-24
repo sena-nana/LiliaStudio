@@ -1,6 +1,6 @@
 //! 首次使用时可一键创建的示例项目，数据覆盖四类对象、关系、成长和一处规则冲突。
 
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 
 use crate::{
     domain::{
@@ -44,7 +44,7 @@ pub fn create_sample_project(connection: &Connection) -> rusqlite::Result<Projec
         &["建筑", "北境"],
     )?;
     let guild = sample.entry(
-        "阵营",
+        "组织",
         "银港商会",
         "垄断北境粮食海运的商会",
         "冬季港口封冻三个月，商会在封冻前囤粮抬价。",
@@ -211,7 +211,10 @@ impl Sample<'_> {
                     { "type": "text", "text": after }
                 ]
             }]});
-            entries.set_documents(&entry.id, &entry.summary, &body.to_string())?;
+            self.connection.execute(
+                "UPDATE entries SET body = ?2 WHERE id = ?1",
+                params![entry.id, body.to_string()],
+            )?;
         }
         sync_mentions(self.connection, source)
     }

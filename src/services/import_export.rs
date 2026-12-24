@@ -10,7 +10,7 @@ use crate::domain::{
         CharacterTraitDeltaRecord, CharacterTraitDeltaRecordDraft, CharacterTraitDeltaRepository,
     },
     entry::{Entry, EntryDraft, EntryRepository},
-    entry_rich_text::{normalize_entry_rich_text, rewrite_mentions},
+    entry_rich_text::normalize_entry_rich_text,
     event::{Event, EventDraft, EventParticipant, EventParticipantDraft, EventRepository},
     object_ref::{ObjectRef, ObjectRefRepository, MENTION_FIELD},
     project::{Project, ProjectDraft, ProjectRepository},
@@ -18,7 +18,7 @@ use crate::domain::{
 };
 use crate::services::{
     character_growth::list_growth_workspace,
-    references::{set_link, sync_mentions},
+    references::{rewrite_documents, set_link, sync_mentions},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -233,24 +233,19 @@ pub fn import_project(
         id_map.insert(entity_key("axiom", &old_id), created.id);
     }
 
-    let imported: Vec<_> = id_map
-        .iter()
-        .filter(|(key, _)| key.starts_with("entry:"))
-        .map(|(_, id)| id.clone())
-        .collect();
-    for id in imported {
-        let Some(entry) = entries.get(&id)? else {
+    for (key, id) in &id_map {
+        let Some((entity_type, _)) = key.split_once(':') else {
             continue;
         };
-        // 归档里没有的对象不能再引用，保留名称作为普通文字。
-        let remap = |document: &str| {
-            rewrite_mentions(document, |target, label| {
-                remap_entity_ref(target.clone(), &id_map).map(|target| (target, label.into()))
-            })
-            .unwrap_or_else(|| document.into())
+        let source = EntityRef {
+            entity_type: entity_type.into(),
+            entity_id: id.clone(),
         };
-        entries.set_documents(&id, &remap(&entry.summary), &remap(&entry.body))?;
-        sync_mentions(connection, &EntityRef::entry(id))?;
+        // 归档里没有的对象不能再引用，保留名称作为普通文字。
+        rewrite_documents(connection, &source, |target, label| {
+            Ok(remap_entity_ref(target.clone(), &id_map).map(|target| (target, label.into())))
+        })?;
+        sync_mentions(connection, &source)?;
     }
 
     for link in archive.links {
