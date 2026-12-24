@@ -7,7 +7,7 @@ use ameya_core::{
         object_ref::FieldLink,
         relation::EntityRef,
     },
-    services::library::LibraryProjectSnapshot,
+    services::{batch::BatchChange, library::LibraryProjectSnapshot},
     studio::Studio,
 };
 
@@ -254,4 +254,64 @@ fn daily_backups_are_kept_for_a_week_and_can_be_restored() {
     studio.restore_backup(&before.name).unwrap();
     assert!(described(&studio));
     assert!(studio.restore_backup("../data/ameya").is_err());
+}
+
+#[test]
+fn a_batch_change_is_undone_without_losing_later_edits() {
+    let fixture = fixture();
+    let entries = fixture.snapshot().entries;
+    let entity = |id: &str| EntityRef {
+        entity_type: "entry".into(),
+        entity_id: id.into(),
+    };
+    let mut picked: Vec<_> = entries.iter().map(|entry| entity(&entry.id)).collect();
+    picked.push(fixture.event.clone());
+    let already = entries[0].tags[0].clone();
+
+    let tagged = fixture
+        .studio
+        .change_objects(&picked, BatchChange::AddTag(format!(" {already} ")))
+        .unwrap();
+    assert!(tagged.len() < picked.len(), "已有标签的对象不算改动");
+    let links = fixture.links();
+    assert!(!links.is_empty());
+    fixture.describe("批量之后又写了一段");
+    fixture.studio.undo_change(&tagged).unwrap();
+    let after = fixture.snapshot();
+    for entry in &entries {
+        let now = after.entries.iter().find(|item| item.id == entry.id);
+        assert_eq!(now.unwrap().tags, entry.tags);
+    }
+    assert!(!fixture.draft().tags.contains(&already));
+    assert_eq!(fixture.draft().description, "批量之后又写了一段");
+    assert_eq!(fixture.links(), links);
+
+    let retyped = fixture
+        .studio
+        .change_objects(&picked, BatchChange::SetEntryType("遗迹".into()))
+        .unwrap();
+    assert_eq!(retyped.len(), entries.len());
+    assert!(fixture
+        .snapshot()
+        .entries
+        .iter()
+        .all(|entry| entry.entry_type == "遗迹"));
+    fixture.studio.undo_change(&retyped).unwrap();
+    for entry in &entries {
+        let after = fixture.snapshot().entries;
+        let now = after.iter().find(|item| item.id == entry.id).unwrap();
+        assert_eq!(now.entry_type, entry.entry_type);
+    }
+
+    let deleted = fixture
+        .studio
+        .change_objects(&picked, BatchChange::Delete)
+        .unwrap();
+    assert!(fixture.snapshot().entries.is_empty());
+    fixture.studio.undo_change(&deleted).unwrap();
+    assert_eq!(fixture.snapshot().entries.len(), entries.len());
+    assert!(fixture
+        .studio
+        .change_objects(&picked, BatchChange::AddTag("  ".into()))
+        .is_err());
 }

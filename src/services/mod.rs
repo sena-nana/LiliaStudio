@@ -1,5 +1,6 @@
 pub mod assistant;
 pub mod audit;
+pub mod batch;
 pub mod character_growth;
 pub mod history;
 pub mod import_export;

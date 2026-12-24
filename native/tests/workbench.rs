@@ -398,12 +398,19 @@ fn typing_at_inserts_a_mention_that_follows_renames() {
     bench.focus("正文");
     bench.press("End", true);
     bench.type_text("常与@");
+    bench.mention_menu();
+    let caret = bench.caret();
     let row = bench
         .nodes()
         .into_iter()
-        .find(|node| node.label.as_deref() == Some("艾琳"))
-        .expect("菜单没有艾琳");
-    assert!(row.bounds.x > 300.0 && row.bounds.y + row.bounds.height < 800.0);
+        .filter(|node| node.role == "list-item" && node.bounds.x > 300.0)
+        .map(|node| node.bounds)
+        .find(|bounds| (240.0..280.0).contains(&bounds.width))
+        .expect("菜单没有展开");
+    assert!(
+        (row.x - caret.x).abs() < 12.0 && (0.0..24.0).contains(&(row.y - caret.y - caret.height)),
+        "菜单不在光标下方：{row:?} {caret:?}"
+    );
     bench.type_text("艾");
     bench.press("Enter", false);
     bench.type_text("交涉。");
@@ -471,6 +478,7 @@ fn clicking_a_candidate_inserts_it_and_keeps_typing_in_the_body() {
     bench.focus("正文");
     bench.press("End", true);
     bench.type_text("@罗");
+    bench.mention_menu();
     bench.click("罗恩");
     bench.type_text("知情。");
     let body = bench.ui().forms.get_untracked().entry.body;
@@ -602,4 +610,119 @@ fn deleting_a_trait_record_asks_first() {
     bench.click("删除「责任感 +0.3」");
     bench.click("删除");
     assert_eq!(bench.stored().growth.records.len(), records - 1);
+}
+
+#[test]
+fn a_list_narrows_and_sorts_until_another_shelf_opens() {
+    let mut bench = Bench::sample();
+    bench.click("角色");
+    let all = bench.rows();
+    assert!(all.len() > 1, "{all:?}");
+    let faction = |bench: &Bench, name: &str| {
+        let library = bench.library();
+        let found = library.characters.iter().find(|item| item.name == name);
+        found.unwrap().faction.clone()
+    };
+    let wanted = faction(&bench, "罗恩");
+    bench.click("筛选和排序");
+    bench.click("阵营");
+    bench.click(&wanted);
+    let shown = bench.rows();
+    assert!(shown.contains(&"罗恩".into()) && shown.len() < all.len());
+    assert!(shown.iter().all(|name| faction(&bench, name) == wanted));
+
+    // 打开一个对象再回来，条件还在。
+    bench.click("罗恩");
+    bench.click("角色");
+    assert_eq!(bench.rows(), shown);
+
+    bench.click("筛选和排序");
+    assert_eq!(bench.rows().len(), all.len());
+    bench.click("筛选和排序");
+    bench.click("排序");
+    bench.click("名称");
+    let mut sorted = all.clone();
+    sorted.sort();
+    assert_eq!(bench.rows(), sorted);
+    bench.click("事件");
+    assert!(!bench.ui().refined());
+}
+
+#[test]
+fn picked_objects_change_together_and_undo_together() {
+    let mut bench = Bench::sample();
+    bench.click("角色");
+    bench.pick("艾琳");
+    bench.pick("罗恩");
+    assert!(bench.ui().editor.get_untracked().is_none());
+    bench.assert_sees("已选 2 项");
+    let tagged = |bench: &Bench| {
+        let stored = bench.stored();
+        let tagged = |tags: &[String]| tags.iter().any(|tag| tag == "主角");
+        stored
+            .characters
+            .iter()
+            .filter(|item| tagged(&item.tags))
+            .count()
+    };
+    bench.click("加标签");
+    bench.type_text("主角");
+    bench.press("Enter", false);
+    assert_eq!(tagged(&bench), 2);
+    bench.assert_sees("已给 2 项加上标签「主角」");
+    assert!(bench.ui().picked.get_untracked().is_empty());
+
+    // 撤销时打开着其中一个：档案跟着更新，之后的保存不会把标签写回去。
+    bench.click("艾琳");
+    bench.click("撤销");
+    assert_eq!(tagged(&bench), 0);
+    bench.write("动机", "撤销之后写的");
+    bench.leave();
+    assert_eq!(tagged(&bench), 0);
+
+    bench.click("地点");
+    let places = bench.rows();
+    bench.pick(&places[0]);
+    bench.click("改类型");
+    bench.type_text("组织");
+    bench.press("Enter", false);
+    assert!(!bench.rows().contains(&places[0]));
+    bench.click("撤销");
+    assert_eq!(bench.rows().len(), places.len());
+
+    bench.pick(&places[0]);
+    bench.press("Escape", false);
+    assert!(bench.ui().picked.get_untracked().is_empty());
+    bench.pick(&places[0]);
+    bench.click("删除");
+    assert!(!bench.rows().contains(&places[0]));
+    bench.click("撤销");
+    assert_eq!(bench.rows().len(), places.len());
+}
+
+#[test]
+fn pasted_names_become_mentions_after_one_confirmation() {
+    let mut bench = Bench::sample();
+    bench.open("角色", "罗恩");
+    bench.write("目标", "带艾琳回银港商会，再见艾琳。罗恩独自离开");
+    bench.assert_sees("发现 3 个可引用的名称：艾琳、银港商会");
+    bench.click("转为引用");
+    assert!(!bench.sees("可引用的名称"));
+    bench.type_text("了。");
+    let goals = bench.ui().forms.get_untracked().character.goals;
+    assert_eq!(goals.objects().len(), 3);
+    bench.leave();
+    let stored = bench.stored();
+    let ron = stored.characters.iter().find(|item| item.name == "罗恩");
+    let ron = ron.unwrap();
+    assert_eq!(
+        entry_rich_text_to_plain_text(&ron.goals),
+        "带艾琳回银港商会，再见艾琳。罗恩独自离开了。"
+    );
+    let targets = stored
+        .references
+        .iter()
+        .filter(|item| item.source.entity_id == ron.id && item.field == "mention")
+        .count();
+    assert!(targets >= 2);
 }

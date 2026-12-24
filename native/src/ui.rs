@@ -35,7 +35,7 @@ use crate::views::mentions::Mention;
 use crate::{
     forms::{
         AxiomForm, CharacterForm, EntryForm, EventForm, Forms, ProjectForm, ProvidersForm,
-        RelationForm, TemplateForm, TraitForm, DEFAULT_ENTRY_TYPE,
+        RelationForm, TemplateForm, TraitForm, DEFAULT_ENTRY_TYPE, ENTRY_STATUSES,
     },
     message::{Confirmation, Msg},
 };
@@ -171,6 +171,16 @@ impl Shelf {
         }
     }
 
+    /// 除标签外，这类资料还能按哪个字段筛选。
+    pub fn facet(&self) -> &'static str {
+        match self.kind {
+            Kind::Entry => "状态",
+            Kind::Character => "阵营",
+            Kind::Event => "地点",
+            Kind::Axiom => "适用地点",
+        }
+    }
+
     pub fn icon(&self) -> Icon {
         match (self.kind, self.entry_type.as_str()) {
             (Kind::Entry, "地点") => tabler::MAP_PIN,
@@ -302,6 +312,13 @@ pub struct Editor {
     pub serial: u64,
 }
 
+/// 需要再填一个词的批量修改。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Batch {
+    Tag,
+    EntryType,
+}
+
 /// 名称写完离开才保存，避免把写到一半的名称同步到各处引用。
 pub const TITLE: &str = "名称";
 pub const SUBJECT: &str = "主语";
@@ -337,7 +354,15 @@ pub struct Ui {
 
     /// 最近打开的对象，从新到旧。
     pub recent: Signal<Vec<EntityRef>>,
+    /// 清单的筛选和排序，空字符串表示不限或默认顺序。
     pub filter: Signal<String>,
+    pub facet: Signal<Option<Arc<str>>>,
+    pub tag: Signal<Option<Arc<str>>>,
+    pub sort: Signal<Option<Arc<str>>>,
+    /// 清单里用 `Ctrl` 选中的对象，以及正在填写的批量修改。
+    pub picked: Signal<Vec<EntityRef>>,
+    pub batch: Signal<Option<Batch>>,
+    pub batch_text: Signal<String>,
     pub selection: Signal<Option<Selection>>,
     pub editor: Signal<Option<Editor>>,
     pub panel: Signal<Option<Panel>>,
@@ -368,6 +393,9 @@ pub struct Ui {
     /// 就地展开的表单。
     pub open_form: NodeRef,
     pub mention: Signal<Option<Mention>>,
+    /// `@` 菜单在这一段里的位置，排好版才知道。
+    pub mention_frame: NodeRef,
+    pub mention_place: Signal<Option<(f32, f32)>>,
 
     pub relation: Store<RelationForm>,
     pub relation_open: Signal<bool>,
@@ -430,6 +458,12 @@ impl Ui {
             deleted: signal(Vec::new()),
             recent: signal(Vec::new()),
             filter: signal(String::new()),
+            facet: signal(Some("".into())),
+            tag: signal(Some("".into())),
+            sort: signal(Some("".into())),
+            picked: signal(Vec::new()),
+            batch: signal(None),
+            batch_text: signal(String::new()),
             selection: signal(None),
             editor: signal(None),
             panel: signal(None),
@@ -449,6 +483,8 @@ impl Ui {
             unseen: signal(None),
             open_form: signal(None),
             mention: signal(None),
+            mention_frame: signal(None),
+            mention_place: signal(None),
             relation: store(RelationForm::blank()),
             relation_open: signal(false),
             versions: signal(Vec::new()),
@@ -488,6 +524,26 @@ impl Ui {
             confirming: signal(false),
             confirmation: signal(None),
         }
+    }
+
+    /// 清单是否设了条件。
+    pub fn refined(&self) -> bool {
+        !self.filter.with(String::is_empty)
+            || [self.facet, self.tag, self.sort]
+                .into_iter()
+                .any(|value| !chosen(value).is_empty())
+    }
+
+    pub fn clear_refinement(&self) {
+        self.filter.set(String::new());
+        for value in [self.facet, self.tag, self.sort] {
+            value.set(Some("".into()));
+        }
+    }
+
+    pub fn clear_picked(&self) {
+        self.picked.set(Vec::new());
+        self.batch.set(None);
     }
 
     pub fn dirty(&self) -> bool {
@@ -627,14 +683,22 @@ pub struct ObjectRow {
     /// 摘要，没有时取正文第一句。
     pub summary: String,
     pub links: usize,
-    /// 供筛选使用的全文，不展示。
+    /// 以下供筛选和排序使用，不展示。
     pub text: String,
+    /// [`Shelf::facet`] 所指字段的内容。
+    pub facet: String,
+    pub tags: Vec<String>,
+    pub updated_at: String,
 }
+
+/// 供筛选和排序的全文、字段、标签和最近修改时间。
+type Sorting<'a> = (String, &'a str, &'a [String], &'a str);
 
 pub fn objects(library: &LibraryProjectSnapshot) -> Vec<ObjectRow> {
     use ameya_core::domain::entry_rich_text::entry_rich_text_to_plain_text as plain;
 
-    let row = |shelf: Shelf, id: &str, title: &str, summary: String, text: String| {
+    let row = |shelf: Shelf, id: &str, title: &str, summary: String, sorting: Sorting| {
+        let (text, facet, tags, updated_at) = sorting;
         let kind = shelf.kind;
         let entity = kind.entity(id);
         let relations = library
@@ -663,6 +727,9 @@ pub fn objects(library: &LibraryProjectSnapshot) -> Vec<ObjectRow> {
             summary,
             links: relations + participations + references,
             text: text.to_lowercase(),
+            facet: facet.into(),
+            tags: tags.to_vec(),
+            updated_at: updated_at.into(),
         }
     };
     let sentence = |documents: &[&str]| {
@@ -687,7 +754,12 @@ pub fn objects(library: &LibraryProjectSnapshot) -> Vec<ObjectRow> {
             &entry.id,
             &entry.title,
             sentence(&[&entry.summary, &entry.body]),
-            text,
+            (
+                text,
+                status_label(&entry.status),
+                &entry.tags,
+                &entry.updated_at,
+            ),
         )
     }));
     rows.extend(library.characters.iter().map(|character| {
@@ -711,7 +783,12 @@ pub fn objects(library: &LibraryProjectSnapshot) -> Vec<ObjectRow> {
             &character.id,
             &character.name,
             sentence(&documents.map(String::as_str)),
-            text,
+            (
+                text,
+                &character.faction,
+                &character.tags,
+                &character.updated_at,
+            ),
         )
     }));
     rows.extend(library.events.iter().map(|event| {
@@ -729,7 +806,7 @@ pub fn objects(library: &LibraryProjectSnapshot) -> Vec<ObjectRow> {
             &event.id,
             &event.title,
             sentence(&[&event.description, &event.outcome]),
-            text,
+            (text, &event.location, &event.tags, &event.updated_at),
         )
     }));
     rows.extend(library.axioms.iter().map(|axiom| {
@@ -746,10 +823,44 @@ pub fn objects(library: &LibraryProjectSnapshot) -> Vec<ObjectRow> {
             &axiom.id,
             &statement,
             sentence(&[&axiom.natural_language]),
-            text,
+            (text, &axiom.scope_location, &axiom.tags, &axiom.updated_at),
         )
     }));
     rows
+}
+
+fn status_label(status: &str) -> &str {
+    ENTRY_STATUSES
+        .iter()
+        .find(|(slug, _)| *slug == status)
+        .map_or(status, |(_, label)| label)
+}
+
+/// 按名称排序的取值；默认顺序是最近修改在前，事件则按时间线。
+pub const SORT_TITLE: &str = "title";
+pub const SORT_RECENT: &str = "recent";
+
+/// 一类资料的清单，已按当前条件筛选和排序。
+pub fn listed(ui: Ui, rows: &[ObjectRow]) -> Vec<ObjectRow> {
+    let text = ui.filter.get().trim().to_lowercase();
+    let (facet, tag) = (chosen(ui.facet), chosen(ui.tag));
+    let mut rows: Vec<_> = rows
+        .iter()
+        .filter(|row| row.text.contains(&text))
+        .filter(|row| facet.is_empty() || *row.facet == *facet)
+        .filter(|row| tag.is_empty() || row.tags.iter().any(|item| **item == *tag))
+        .cloned()
+        .collect();
+    match &*chosen(ui.sort) {
+        SORT_TITLE => rows.sort_by(|left, right| left.title.cmp(&right.title)),
+        SORT_RECENT => rows.sort_by(|left, right| right.updated_at.cmp(&left.updated_at)),
+        _ => {}
+    }
+    rows
+}
+
+fn chosen(value: Signal<Option<Arc<str>>>) -> Arc<str> {
+    value.get().unwrap_or_default()
 }
 
 fn first_sentence(text: &str) -> String {

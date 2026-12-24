@@ -17,6 +17,7 @@ use ameya_core::{
     },
     services::{
         audit::audit_snapshot,
+        batch::{BatchChange, BatchUndo},
         jobs::{AiJob, JobInput},
         prompts::PromptTemplateDraft,
         search::SearchResult,
@@ -29,7 +30,7 @@ use nana_ui::{
     notices::{Notice, NoticeCenter, NoticeHost, NoticePlacement, NoticeSource},
     platform::{host::WindowCommand, SystemAppearance, WindowEvent, WindowId},
     runtime::{
-        rich::RichText,
+        rich::{RichText, OBJECT_REPLACEMENT},
         view::{with_refs, StorePath},
         ActionDescriptor, ActionRegistry, AppContext, CapturedStroke, CommandPalette,
         CommandPaletteEvent, CommandPaletteItem, ContextPredicate, DesktopShell, DocumentId,
@@ -57,7 +58,7 @@ use crate::{
         objects, parse_entity, title_of, Area, AssistantTab, Editor, EditorKey, Kind, Panel,
         ProviderCheck, Selection, SettingsPage, Shelf, Ui, SUBJECT, TITLE,
     },
-    views,
+    views::{self, mentions::MENU_WIDTH},
 };
 
 pub(crate) type Context = RuntimeProgramContext<Msg>;
@@ -233,6 +234,7 @@ impl<S: StudioSource> AmeyaApp<S> {
             .ui
             .library
             .with(|library| Ui::forms_for(library, selection.as_ref()));
+        self.ui.clear_picked();
         self.serial += 1;
         let editor = selection
             .as_ref()
@@ -352,7 +354,7 @@ impl<S: StudioSource> AmeyaApp<S> {
         self.ui.area.set(Area::Library);
         if self.ui.shelf.get_untracked() != shelf {
             self.ui.shelf.set(shelf);
-            self.ui.filter.set(String::new());
+            self.ui.clear_refinement();
         }
     }
 
@@ -517,13 +519,17 @@ impl<S: StudioSource> AmeyaApp<S> {
         }
     }
 
-    fn focus_field(&self, field: &'static str, cx: &mut AppContext) -> Result<(), FrameworkError> {
-        let found = self.ui.fields.with_untracked(|fields| {
+    fn field_node(&self, field: &str) -> Option<StableNodeId> {
+        self.ui.fields.with_untracked(|fields| {
             fields
                 .iter()
                 .find(|(name, _)| *name == field)
                 .map(|(_, id)| *id)
-        });
+        })
+    }
+
+    fn focus_field(&self, field: &'static str, cx: &mut AppContext) -> Result<(), FrameworkError> {
+        let found = self.field_node(field);
         let document = found.and_then(|id| cx.world().document_of(id));
         match found.zip(document) {
             Some((id, document)) => {
@@ -588,8 +594,9 @@ impl<S: StudioSource> AmeyaApp<S> {
         })
     }
 
-    /// 新内容要等下一次布局才有位置，所以由稍后的唤醒来滚动。
+    /// 新内容要等下一次布局才有位置，所以由稍后的唤醒来放置和滚动。
     fn reveal(&self, cx: &mut AppContext) -> Result<(), FrameworkError> {
+        self.place_mention_menu(cx);
         let Some(node) = self.ui.unseen.get_untracked() else {
             return Ok(());
         };
@@ -600,6 +607,26 @@ impl<S: StudioSource> AmeyaApp<S> {
         }
         self.ui.unseen.set(None);
         Ok(())
+    }
+
+    fn mention_unplaced(&self) -> bool {
+        self.ui.mention.with_untracked(Option::is_some)
+            && self.ui.mention_place.with_untracked(Option::is_none)
+    }
+
+    /// 菜单从光标下方展开，继续输入时不跟着移动。
+    fn place_mention_menu(&self, cx: &AppContext) {
+        if !self.mention_unplaced() {
+            return;
+        }
+        let place = self.ui.mention_frame.get_untracked().and_then(|id| {
+            let world = cx.world();
+            let frame = world.node_viewport_bounds(id)?;
+            let caret = cx.focused_text_cursor_area(world.document_of(id)?)?;
+            let left = (caret.x - frame.x).min(frame.width - MENU_WIDTH).max(0.0);
+            Some((left, caret.y + caret.height - frame.y))
+        });
+        self.ui.mention_place.set(Some(place.unwrap_or_default()));
     }
 
     fn insert_mention(&self, target: &EntityRef, cx: &mut AppContext) -> Result<(), String> {
@@ -622,6 +649,36 @@ impl<S: StudioSource> AmeyaApp<S> {
         )
         .map_err(failed)?;
         RichTextEditor::edit(cx, editor, RichEditCommand::InsertObject(object)).map_err(failed)?;
+        if let Some(document) = cx.world().document_of(id) {
+            cx.focus_node(document, id).map_err(failed)?;
+        }
+        Ok(())
+    }
+
+    /// 从后往前替换，前面的位置不受影响；光标留在原来的文字旁。
+    fn link_names(&self, field: &str, cx: &mut AppContext) -> Result<(), String> {
+        let failed = |error: FrameworkError| format!("插入引用失败：{error}");
+        let Some(id) = self.field_node(field) else {
+            return Ok(());
+        };
+        let editor = Entity::<RichTextEditor>::from_stable_id(id);
+        let (found, mut caret) = cx
+            .read(editor, |view| {
+                let names = views::mentions::linkable(self.ui);
+                (names.find(&view.value), view.selection().1)
+            })
+            .map_err(failed)?;
+        for name in found.into_iter().rev() {
+            let object = mention_object(&name.target, &name.title);
+            if caret >= name.range.end {
+                caret = caret - name.range.len() + OBJECT_REPLACEMENT.len_utf8();
+            }
+            RichTextEditor::edit(cx, editor, RichEditCommand::Select(name.range))
+                .map_err(failed)?;
+            RichTextEditor::edit(cx, editor, RichEditCommand::InsertObject(object))
+                .map_err(failed)?;
+        }
+        RichTextEditor::edit(cx, editor, RichEditCommand::Select(caret..caret)).map_err(failed)?;
         if let Some(document) = cx.world().document_of(id) {
             cx.focus_node(document, id).map_err(failed)?;
         }
@@ -660,6 +717,36 @@ impl<S: StudioSource> AmeyaApp<S> {
             Notice::message(format!("已删除「{title}」"), ToastTone::Info)
                 .action("撤销", Msg::RestoreObject(entity)),
         );
+        Ok(())
+    }
+
+    fn batch(&mut self, change: BatchChange) -> Result<(), String> {
+        let picked = self.ui.picked.get_untracked();
+        let undo = self.studio()?.change_objects(&picked, change)?;
+        self.ui.clear_picked();
+        if undo.is_empty() {
+            self.notify("选中的对象已经是这样", ToastTone::Info);
+            return Ok(());
+        }
+        self.load_library()?;
+        let count = undo.len();
+        let text = match &undo {
+            BatchUndo::RemoveTag(tag, _) => format!("已给 {count} 项加上标签「{tag}」"),
+            BatchUndo::SetEntryTypes(_) => format!("已改 {count} 项的类型"),
+            BatchUndo::Restore(_) => format!("已删除 {count} 项"),
+        };
+        self.post(Notice::message(text, ToastTone::Info).action("撤销", Msg::UndoBatch(undo)));
+        Ok(())
+    }
+
+    fn undo_batch(&mut self, undo: &BatchUndo) -> Result<(), String> {
+        self.studio()?.undo_change(undo)?;
+        self.load_library()?;
+        // 打开着的档案可能就在其中，重新读取才不会把撤销掉的内容写回去。
+        if let Some(entity) = self.ui.current() {
+            self.edit(Some(Selection::Existing(entity)));
+        }
+        self.notify("已撤销", ToastTone::Success);
         Ok(())
     }
 
@@ -1171,6 +1258,7 @@ impl<S: StudioSource> AmeyaApp<S> {
             }
             Msg::InsertMention(target) => self.insert_mention(&target, cx)?,
             Msg::CreateMention => self.create_mention(cx)?,
+            Msg::LinkNames(field) => self.link_names(field, cx)?,
             // 原因写在名称下方，不重复弹通知。
             Msg::Save => drop(self.written("")),
             Msg::Written(field) => drop(self.written(field)),
@@ -1198,6 +1286,8 @@ impl<S: StudioSource> AmeyaApp<S> {
                 self.load_library()?;
                 self.notify("已恢复", ToastTone::Success);
             }
+            Msg::Batch(change) => self.batch(change)?,
+            Msg::UndoBatch(undo) => self.undo_batch(&undo)?,
             Msg::RestoreVersion(id) => {
                 let entity = self.studio()?.restore_version(&id)?;
                 self.load_library()?;
@@ -1710,13 +1800,19 @@ impl<S: StudioSource> ApplicationState for AmeyaApp<S> {
                 self.save_at = Some(Instant::now() + AUTOSAVE);
             }
             let escape = key.is_pressed() && key.logical.0.as_ref() == "Escape";
-            if escape
-                && !input.disposition.handled
-                && self.palette.is_none()
-                && self.ui.writing.with_untracked(Option::is_some)
-            {
-                self.abandon(cx, document)?;
-                return Ok(RuntimeProgramUpdate::redraw(id));
+            if escape && !input.disposition.handled && self.palette.is_none() {
+                if self.ui.writing.with_untracked(Option::is_some) {
+                    self.abandon(cx, document)?;
+                    return Ok(RuntimeProgramUpdate::redraw(id));
+                }
+                if self.ui.batch.with_untracked(Option::is_some) {
+                    self.ui.batch.set(None);
+                    return Ok(RuntimeProgramUpdate::redraw(id));
+                }
+                if !self.ui.picked.with_untracked(Vec::is_empty) {
+                    self.ui.clear_picked();
+                    return Ok(RuntimeProgramUpdate::redraw(id));
+                }
             }
         }
         if let Some(key) = self.ui.editor_key.get_untracked() {
@@ -1834,7 +1930,8 @@ impl<S: StudioSource> ApplicationState for AmeyaApp<S> {
         if self.save_at.is_none() && self.autosaves() {
             self.save_at = Some(Instant::now() + AUTOSAVE);
         }
-        if self.reveal_at.is_none() && self.ui.unseen.with_untracked(Option::is_some) {
+        let unseen = self.ui.unseen.with_untracked(Option::is_some) || self.mention_unplaced();
+        if self.reveal_at.is_none() && unseen {
             self.reveal_at = Some(Instant::now() + LAYOUT);
         }
         self.sync(window.document.context_mut(), context);

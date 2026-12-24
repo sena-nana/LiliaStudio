@@ -18,17 +18,18 @@ use nana_ui::{
         ScrollAxes, ScrollView, SearchDropdownEvent, SelectOption, SemanticColorRole, StatusTone,
         TextArea, TextSubmitted,
     },
-    theme::space,
+    theme::{space, TypeRole},
     ButtonKind,
 };
 
 use super::{
     action, body, buttons, captioned, dock, fact, group, list_row, muted, object_picker,
     page_column, page_title, passage, picker, primary, quiet, raised, row_action, section, time,
-    title, Msg,
+    title, Msg, READING_LINE,
 };
-use crate::ui::{
-    job_status, job_type, parse_entity, send, title_of, AssistantTab, SettingsPage, Ui,
+use crate::{
+    theme::typography,
+    ui::{job_status, job_type, parse_entity, send, title_of, AssistantTab, SettingsPage, Ui},
 };
 
 pub fn page(ui: Ui) -> impl IntoView {
@@ -334,7 +335,8 @@ fn outcome(job: AiJob) -> AnyView {
 fn markdown(source: &str) -> NativeMarkdown {
     let mut view = NativeMarkdown::from_source(source);
     Arc::make_mut(&mut view.style.layout).width = Some(LengthSpec::Fill);
-    view
+    view.text_size(typography().size(TypeRole::Heading))
+        .line_height(READING_LINE)
 }
 
 // ---- 推演 ----

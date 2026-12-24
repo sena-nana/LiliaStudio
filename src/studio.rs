@@ -41,6 +41,9 @@ use crate::{
             build_assistant_messages, build_project_context, build_simulation_messages,
             ContextQuery, ProjectContext,
         },
+        batch::{
+            change_objects, delete_object, restore_object, undo_change, BatchChange, BatchUndo,
+        },
         character_growth::create_trait_delta_record,
         history::{
             link_field, list_versions, restore_version, write_object, ObjectContent,
@@ -299,25 +302,31 @@ impl Studio {
     }
 
     pub fn delete_object(&self, entity: &EntityRef) -> Result<(), String> {
-        let id = &entity.entity_id;
-        self.write(|connection| match entity.entity_type.as_str() {
-            "entry" => EntryRepository::new(connection).soft_delete(id),
-            "character" => CharacterRepository::new(connection).soft_delete(id),
-            "event" => EventRepository::new(connection).soft_delete(id),
-            "axiom" => AxiomRepository::new(connection).soft_delete(id),
-            _ => Err(rusqlite::Error::InvalidQuery),
-        })
+        self.write(|connection| delete_object(connection, entity))
     }
 
     pub fn restore_object(&self, entity: &EntityRef) -> Result<(), String> {
-        let id = &entity.entity_id;
-        self.write(|connection| match entity.entity_type.as_str() {
-            "entry" => EntryRepository::new(connection).restore(id),
-            "character" => CharacterRepository::new(connection).restore(id),
-            "event" => EventRepository::new(connection).restore(id),
-            "axiom" => AxiomRepository::new(connection).restore(id),
-            _ => Err(rusqlite::Error::InvalidQuery),
-        })
+        self.write(|connection| restore_object(connection, entity))
+    }
+
+    /// 要么全部改完，要么都不改。
+    pub fn change_objects(
+        &self,
+        entities: &[EntityRef],
+        change: BatchChange,
+    ) -> Result<BatchUndo, String> {
+        let change = match change {
+            BatchChange::AddTag(tag) => BatchChange::AddTag(required(&tag, "请填写标签")?),
+            BatchChange::SetEntryType(entry_type) => {
+                BatchChange::SetEntryType(required(&entry_type, "请填写类型")?)
+            }
+            BatchChange::Delete => BatchChange::Delete,
+        };
+        self.write(|connection| change_objects(connection, entities, &change))
+    }
+
+    pub fn undo_change(&self, undo: &BatchUndo) -> Result<(), String> {
+        self.write(|connection| undo_change(connection, undo))
     }
 
     pub fn deleted_objects(&self, project_id: &str) -> Result<Vec<DeletedObject>, String> {

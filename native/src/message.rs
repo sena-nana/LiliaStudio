@@ -3,7 +3,10 @@ use std::path::PathBuf;
 use ameya_core::{
     ai::settings::AiProviderKind,
     domain::{object_ref::ObjectRef, relation::EntityRef},
-    services::search::SearchResult,
+    services::{
+        batch::{BatchChange, BatchUndo},
+        search::SearchResult,
+    },
     studio::ThemePreference,
 };
 use nana_ui::runtime::CommandPaletteEvent;
@@ -29,12 +32,17 @@ pub enum Msg {
     ToggleDetails,
     Delete,
     RestoreObject(EntityRef),
+    /// 修改清单里选中的全部对象。
+    Batch(BatchChange),
+    UndoBatch(BatchUndo),
     RestoreVersion(String),
     RestoreBackup(String),
 
     /// 用这个对象替换正在输入的 `@名称`。
     InsertMention(EntityRef),
     CreateMention,
+    /// 把这一段里已有对象的名称都改为引用。
+    LinkNames(&'static str),
 
     /// 把字段里已有的文字改为引用。
     LinkFields(Vec<ObjectRef>),
@@ -116,6 +124,7 @@ impl Msg {
                 | Self::ImportFrom(_)
                 | Self::SaveAnswer(_)
                 | Self::LinkFields(_)
+                | Self::UndoBatch(_)
                 | Self::RestoreVersion(_)
                 | Self::RestoreBackup(_)
                 | Self::CloseWindow

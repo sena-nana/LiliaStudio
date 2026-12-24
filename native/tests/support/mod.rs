@@ -22,9 +22,10 @@ use ameya_nana::{
     secrets::InMemorySecretStore,
     ui::Ui,
 };
+use nana_ui::runtime::LayoutBox;
 use nana_ui::{
     host_desktop::RuntimeApplication,
-    platform::{InputModifiers, KeyState, WindowDescriptor, WindowId},
+    platform::{InputModifiers, KeyState, PointerPhase, WindowDescriptor, WindowId},
 };
 use nana_ui_devtools::{
     agent::{AccessibilityDumpNode, Target},
@@ -190,6 +191,33 @@ impl Bench {
     /// 点击第一个名称相符的可交互控件；列表行的名称以标题开头，后面是附注。
     #[track_caller]
     pub fn click(&mut self, label: &str) {
+        let point = self.center_of(label);
+        self.host.click(WINDOW, point).unwrap();
+        self.settle();
+    }
+
+    /// 按住 `Ctrl` 点击。
+    #[track_caller]
+    pub fn pick(&mut self, label: &str) {
+        let point = self.center_of(label);
+        let ctrl = InputModifiers {
+            control: true,
+            ..InputModifiers::default()
+        };
+        for (phase, button, held) in [
+            (PointerPhase::Move, -1, 0),
+            (PointerPhase::Down, 0, 1),
+            (PointerPhase::Up, 0, 0),
+        ] {
+            self.host
+                .mouse(WINDOW, phase, point, button, held, ctrl)
+                .unwrap();
+        }
+        self.settle();
+    }
+
+    #[track_caller]
+    fn center_of(&self, label: &str) -> (f32, f32) {
         let nodes = self.nodes();
         let interactive = |node: &&AccessibilityDumpNode| {
             !matches!(node.role.as_str(), "text" | "generic" | "text-input") && !node.disabled
@@ -211,12 +239,28 @@ impl Bench {
                 .collect();
             panic!("没有可点击的「{label}」，现有：{names:?}");
         };
-        let point = (
+        (
             bounds.x + bounds.width / 2.0,
             bounds.y + bounds.height / 2.0,
-        );
-        self.host.click(WINDOW, point).unwrap();
-        self.settle();
+        )
+    }
+
+    /// 清单里各行的名称，从上到下。
+    pub fn rows(&self) -> Vec<String> {
+        let library = self.library();
+        let titles: Vec<_> = (library.entries.into_iter().map(|item| item.title))
+            .chain(library.characters.into_iter().map(|item| item.name))
+            .chain(library.events.into_iter().map(|item| item.title))
+            .collect();
+        let mut rows: Vec<_> = self
+            .nodes()
+            .into_iter()
+            .filter(|node| node.role == "list-item" && node.bounds.x > 300.0)
+            .filter_map(|node| Some((node.bounds.y, node.label?)))
+            .filter(|(_, label)| titles.contains(label))
+            .collect();
+        rows.sort_by(|left, right| left.0.total_cmp(&right.0));
+        rows.into_iter().map(|(_, label)| label).collect()
     }
 
     #[track_caller]
@@ -305,6 +349,27 @@ impl Bench {
             std::thread::sleep(Duration::from_millis(20));
             self.settle();
         }
+    }
+
+    /// 光标在窗口里的位置。
+    pub fn caret(&mut self) -> LayoutBox {
+        self.host
+            .runtime()
+            .with_document_mut(WINDOW, |document| {
+                let id = document.document();
+                document.context_mut().focused_text_cursor_area(id)
+            })
+            .unwrap()
+            .flatten()
+            .expect("没有正在输入的地方")
+    }
+
+    /// 等 `@` 菜单在光标下方展开。
+    pub fn mention_menu(&mut self) {
+        self.wait("`@` 菜单展开", |bench| {
+            bench.ui().mention_place.get_untracked().is_some()
+        });
+        self.revealed();
     }
 
     /// 等刚展开的表单滚进视野。

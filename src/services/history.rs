@@ -83,6 +83,27 @@ pub fn write_object(
     Ok(entity)
 }
 
+/// 修改一个对象的内容；`change` 返回是否真的改了，没改就不写入。
+pub fn edit_object(
+    connection: &Connection,
+    entity: &EntityRef,
+    change: impl FnOnce(&mut ObjectContent) -> bool,
+) -> rusqlite::Result<bool> {
+    let Some((_, mut snapshot, _)) = capture(connection, entity)? else {
+        return Ok(false);
+    };
+    let changed = change(&mut snapshot.content);
+    if changed {
+        write_object(
+            connection,
+            Some(&entity.entity_id),
+            snapshot,
+            VersionSource::Edit,
+        )?;
+    }
+    Ok(changed)
+}
+
 /// 把一个字段改为引用，并记入来源对象的历史。
 pub fn link_field(
     connection: &Connection,

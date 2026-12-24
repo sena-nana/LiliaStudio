@@ -130,6 +130,9 @@ mod tests {
             summary: String::new(),
             links: 0,
             text: text.into(),
+            facet: String::new(),
+            tags: Vec::new(),
+            updated_at: String::new(),
         }
     }
 

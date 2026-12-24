@@ -89,23 +89,20 @@ pub fn mention_object(target: &EntityRef, label: &str) -> RichObject {
 
 const UNTINTED: MentionColors = MentionColors {
     text: [0.0, 0.0, 0.0, 1.0],
-    fill: [0.0; 4],
+    underline: [0.0; 4],
 };
 
-/// 引用的文字和底色，随主题变化。
+/// 引用的文字和下划线，随主题变化。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MentionColors {
     pub text: [f32; 4],
-    pub fill: [f32; 4],
+    pub underline: [f32; 4],
 }
 
 fn mention_style(colors: MentionColors) -> RichLabelStyle {
     RichLabelStyle {
-        fill: colors.fill,
-        text: colors.text,
-        scale: 1.0,
-        weight: Some(400),
-        ..RichLabelStyle::default()
+        underline: Some(colors.underline),
+        ..RichLabelStyle::inline(colors.text)
     }
 }
 
@@ -655,7 +652,7 @@ mod tests {
             &rich,
             MentionColors {
                 text: [0.1, 0.5, 0.4, 1.0],
-                fill: [0.9, 0.9, 0.9, 1.0],
+                underline: [0.9, 0.9, 0.9, 1.0],
             },
         );
         assert_ne!(tinted, rich);

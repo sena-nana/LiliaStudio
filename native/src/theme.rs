@@ -65,7 +65,7 @@ fn metrics() -> ThemeMetrics {
 
 /// 阅读用三档：`Heading` 是正文，`CardTitle` 是列表说明，`Display` 是对象名称。
 /// 其余是界面文字，除标题栏外不小于 14。
-fn typography() -> TypographyTokens {
+pub fn typography() -> TypographyTokens {
     TypographyTokens {
         hint: 12.0,
         meta: 14.0,

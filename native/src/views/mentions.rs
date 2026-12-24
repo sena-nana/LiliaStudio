@@ -20,15 +20,19 @@ use nana_ui::{
     CompiledTheme, HAIRLINE,
 };
 
-use super::{experience, list_row, muted, object::writing, relations, Msg};
+use super::{experience, list_row, muted, object::writing, relations, row_action, Msg};
 use crate::{
+    name_links::{FoundName, Names},
     rich_convert::{
         end_headings_at_line_breaks, mentioned, tint_mentions, untint_mentions, MentionColors,
     },
-    ui::{entity_key, matching, send, title_of, EditorKey, Ui},
+    ui::{entity_key, matching, send, title_of, EditorKey, Kind, Ui},
 };
 
+/// 提示里最多写出几个名称。
+const HINTED_NAMES: usize = 3;
 const MENU_ROWS: usize = 5;
+pub const MENU_WIDTH: f32 = 280.0;
 const QUERY_CHARS: usize = 20;
 
 /// 光标前正在输入的 `@名称`，`start` 是 `@` 的字节位置。
@@ -88,6 +92,24 @@ pub fn candidates(ui: Ui) -> Vec<Candidate> {
     rows
 }
 
+/// 正文里可以改为引用的名称，不含当前对象和规则。
+pub fn linkable(ui: Ui) -> Names {
+    let current = ui.current();
+    ui.library.with(|library| {
+        let entries = library.entries.iter();
+        let characters = library.characters.iter();
+        let events = library.events.iter();
+        Names::new(
+            entries
+                .map(|item| (&item.title, Kind::Entry.entity(&item.id)))
+                .chain(characters.map(|item| (&item.name, Kind::Character.entity(&item.id))))
+                .chain(events.map(|item| (&item.title, Kind::Event.entity(&item.id))))
+                .map(|(title, entity)| (title.clone(), entity)),
+            current.as_ref(),
+        )
+    })
+}
+
 /// 键盘选中的对象，选中的是“新建”时为空。
 pub fn chosen(ui: Ui) -> Option<EntityRef> {
     let selected = ui
@@ -103,7 +125,7 @@ pub fn colors(theme: &CompiledTheme) -> MentionColors {
     let palette = theme.palette();
     MentionColors {
         text: palette.text.as_rgba_array(),
-        fill: palette.subtle.as_rgba_array(),
+        underline: palette.text.as_rgba_array(),
     }
 }
 
@@ -125,6 +147,7 @@ pub fn register(ui: Ui, field: &'static str, id: StableNodeId, cx: &mut AppConte
 pub fn passage(ui: Ui, name: &'static str, content: impl StorePath<Value = RichText>) -> AnyView {
     let theme = theme_signal();
     let node = node_ref();
+    let frame = node_ref();
     let here = computed(move || {
         ui.writing.with(|writing| {
             writing
@@ -169,6 +192,7 @@ pub fn passage(ui: Ui, name: &'static str, content: impl StorePath<Value = RichT
             _ => {}
         }
         ui.mention_editor.set(node.get_untracked());
+        ui.mention_frame.set(frame.get_untracked());
         track(ui, Mention::at(view.value.text(), view.selection()));
     });
     let options = computed(move || {
@@ -178,6 +202,14 @@ pub fn passage(ui: Ui, name: &'static str, content: impl StorePath<Value = RichT
             Vec::new()
         }
     });
+    let names = computed(move || {
+        if here.get() {
+            linkable(ui)
+        } else {
+            Names::default()
+        }
+    });
+    let found = computed(move || names.with(|names| content.with(|content| names.find(content))));
     let empty = move || !here.get() && content.with(RichText::is_empty);
     writing(
         ui,
@@ -188,6 +220,7 @@ pub fn passage(ui: Ui, name: &'static str, content: impl StorePath<Value = RichT
                 .radius(RadiusTier::Md),
         )
         .css(css! { position: relative; padding: theme(space-md) theme(space-xxxl); })
+        .node_ref(frame)
         .bind(move |stack| {
             let color = if here.get() {
                 SemanticColorRole::BorderStrong
@@ -201,7 +234,11 @@ pub fn passage(ui: Ui, name: &'static str, content: impl StorePath<Value = RichT
             when(empty, move || placeholder(name)),
             when(move || here.get(), move || legend(name)),
             when(
-                move || !options.with(Vec::is_empty),
+                move || !found.with(Vec::is_empty),
+                move || name_hint(name, found),
+            ),
+            when(
+                move || !options.with(Vec::is_empty) && ui.mention_place.with(Option::is_some),
                 move || menu(ui, options),
             ),
         )),
@@ -229,20 +266,53 @@ fn legend(name: &'static str) -> impl IntoView {
         )
 }
 
+/// 压在下边框上的提示：这一段里有几个名称还不是引用。
+fn name_hint(field: &'static str, found: Computed<Vec<FoundName>>) -> impl IntoView {
+    let label = move || {
+        found.with(|found| {
+            let mut titles: Vec<_> = Vec::new();
+            for name in found {
+                if !titles.contains(&name.title.as_str()) {
+                    titles.push(&name.title);
+                }
+            }
+            let more = if titles.len() > HINTED_NAMES {
+                "等"
+            } else {
+                ""
+            };
+            let shown = titles[..titles.len().min(HINTED_NAMES)].join("、");
+            format!("发现 {} 个可引用的名称：{shown}{more}", found.len())
+        })
+    };
+    row()
+        .css(css! { position: absolute; left: 0; right: 0; bottom: -14px; z-index: 10; padding: 0 theme(space-xxxl); justify-content: flex-end; pointer-events: none; })
+        .children(
+            widget(Stack::row(0.0).surface(SemanticColorRole::Background))
+                .css(css! { padding: 0 theme(space-sm); gap: theme(space-sm); align-items: center; pointer-events: auto; })
+                .children((muted(label), row_action("转为引用", Msg::LinkNames(field)))),
+        )
+}
+
 fn menu(ui: Ui, options: Computed<Vec<Candidate>>) -> impl IntoView {
     ui.unseen.set(Some(ui.mention_menu));
     let selected = move || {
         ui.mention
             .with(|item| item.as_ref().map_or(0, |m| m.selected))
     };
-    widget(
-        Stack::column(0.0)
-            .surface(SemanticColorRole::Raised)
-            .border(SemanticColorRole::BorderSoft, HAIRLINE)
-            .radius(RadiusTier::Lg)
-            .elevation(ElevationRole::Surface),
-    )
-    .css(css! { position: absolute; left: 16px; top: 100%; width: 280px; z-index: 20; padding: theme(space-xs); gap: theme(space-xxs); })
+    let (left, top) = ui.mention_place.get_untracked().unwrap_or_default();
+    let card = Stack::column(0.0)
+        .width(LengthSpec::Px(MENU_WIDTH))
+        .surface(SemanticColorRole::Raised)
+        .border(SemanticColorRole::BorderSoft, HAIRLINE)
+        .radius(RadiusTier::Lg)
+        .elevation(ElevationRole::Surface)
+        .with_layout(|layout| {
+            layout.offset_left = Some(LengthSpec::Px(left));
+            layout.offset_top = Some(LengthSpec::Px(top));
+        });
+    widget(card)
+    .css(css! { position: absolute; z-index: 20; padding: theme(space-xs); gap: theme(space-xxs); })
     .node_ref(ui.mention_menu)
     .children(each(
         computed(move || options.get().into_iter().enumerate().collect::<Vec<_>>()),
@@ -272,6 +342,10 @@ fn track(ui: Ui, next: Option<Mention>) {
         }
         next
     });
+    let moved = previous.as_ref().map(|item| item.start) != next.as_ref().map(|item| item.start);
+    if moved {
+        ui.mention_place.set(None);
+    }
     if next != previous {
         ui.mention.set(next);
     }
