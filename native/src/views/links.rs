@@ -48,7 +48,7 @@ pub fn property_link(
         if query.is_empty() || !typed.get() || !writing_here() || target.with(Option::is_some) {
             return Vec::new();
         }
-        let mut found = matching(ui, &query);
+        let mut found = matching(ui, &query, ui.current().as_ref());
         found.retain(|row| field.accepts(&row.entity));
         found.truncate(ROWS);
         found

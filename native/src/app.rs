@@ -14,6 +14,7 @@ use ameya_core::{
         character_trait_delta::CharacterTraitDeltaRecordDraft,
         check_waiver::CheckWaiver,
         project::ProjectDraft,
+        proposal::ProposalContent,
         relation::{EntityRef, RelationDraft},
     },
     services::{
@@ -24,7 +25,6 @@ use ameya_core::{
         jobs::{AiJob, JobInput},
         prompts::PromptTemplateDraft,
         proposals::AcceptUndo,
-        search::SearchResult,
     },
     studio::{ImportSource, Preferences, Studio, ThemePreference},
 };
@@ -32,35 +32,34 @@ use nana_ui::{
     code_editor::{RichEditCommand, RichTextEditor},
     core::TITLE_BAR_HEIGHT,
     notices::{Notice, NoticeCenter, NoticeHost, NoticePlacement, NoticeSource},
-    platform::{host::WindowCommand, SystemAppearance, WindowEvent, WindowId},
+    platform::{host::WindowCommand, SystemAppearance, WindowEvent, WindowId, WindowRole},
     runtime::{
         rich::{RichText, OBJECT_REPLACEMENT},
-        view::{with_refs, StorePath},
-        ActionDescriptor, ActionRegistry, AppContext, CapturedStroke, CommandPalette,
-        CommandPaletteEvent, CommandPaletteItem, ContextPredicate, DesktopShell, DocumentId,
-        Entity, FrameworkError, KeyBinding, KeyContext, KeyModifiers, Keymap, KeymapState,
-        OverlayHost, PanelInsets, PopoverAlignment, StableNodeId, Task, ToastTone, Workspace,
-        WorkspaceMutation, CONTEXT_MODAL,
+        view::{with_refs, NodeRef, StorePath},
+        ActionDescriptor, ActionRegistry, AppContext, CapturedStroke, ContextPredicate,
+        DesktopShell, DocumentId, Entity, FrameworkError, KeyBinding, KeyContext, KeyModifiers,
+        Keymap, KeymapState, PanelInsets, PopoverAlignment, StableNodeId, Task, ToastTone,
+        Workspace, WorkspaceMutation, CONTEXT_MODAL,
     },
     theme::space,
     widgets::{Breadcrumb, BreadcrumbItem, BreadcrumbTone},
     ApplicationState, ApplicationWindow, CompiledTheme, FileDialogKind, FileDialogRequest,
     FileFilter, InputPayload, RegionId, RoutedInput, RuntimeProgramContext, RuntimeProgramUpdate,
-    ThemeAppearance,
+    ThemeAppearance, WindowDescriptor,
 };
 
 use crate::{
     forms::{
-        Forms, FormsStoreFields, ProjectForm, ProviderForm, ProvidersForm, RelationForm,
+        Forms, FormsStoreFields, NoteForm, ProjectForm, ProviderForm, ProvidersForm, RelationForm,
         TemplateForm, TraitForm,
     },
     message::{Confirmation, Msg},
     palette,
-    rich_convert::mention_object,
+    rich_convert::{mention_object, rich_to_stored},
     runner::JobRunner,
     ui::{
-        objects, parse_entity, title_of, Area, AssistantTab, AuditTab, Editor, EditorKey, Kind,
-        Panel, ProviderCheck, Selection, SettingsPage, Shelf, Ui, SUBJECT, TITLE,
+        parse_entity, title_of, Area, AssistantTab, AuditTab, Editor, EditorKey, Finder, Kind,
+        MiniTab, Panel, Paper, ProviderCheck, Selection, SettingsPage, Shelf, Ui, SUBJECT, TITLE,
     },
     views::{self, mentions::MENU_WIDTH},
 };
@@ -78,6 +77,7 @@ const DIALOG_IMPORT: u64 = 2;
 const DIALOG_DOCUMENTS: u64 = 3;
 const EXTRACT: &str = "importExtract";
 const NOTICE_LAYER: i32 = 2000;
+const MINI: &str = "mini";
 
 /// 决定应用打开哪一份数据；测试用它换成临时目录和假的 AI 网关。
 pub trait StudioSource: 'static {
@@ -92,7 +92,11 @@ pub struct AmeyaApp<S> {
     keymap_state: KeymapState,
     notices: NoticeCenter<(), Msg>,
     surface: Option<Surface>,
-    palette: Option<Palette>,
+    hosts: HashMap<WindowId, NoticeHost<(), Msg>>,
+    mini: Option<WindowId>,
+    opening_mini: bool,
+    /// 正在处理的操作来自哪扇窗口，提示就显示在那里。
+    at: WindowId,
     confirming: Option<Msg>,
     /// 进入设置前所在的页面，「返回」回到那里。
     before_settings: Area,
@@ -115,15 +119,7 @@ struct Backend {
 
 struct Surface {
     shell: Entity<DesktopShell>,
-    overlay: Entity<OverlayHost>,
     breadcrumb: Entity<Breadcrumb>,
-    notices: NoticeHost<(), Msg>,
-}
-
-struct Palette {
-    entity: Entity<CommandPalette>,
-    query: String,
-    semantic: Vec<SearchResult>,
 }
 
 impl<S: StudioSource> AmeyaApp<S> {
@@ -150,11 +146,8 @@ impl<S: StudioSource> AmeyaApp<S> {
     }
 
     fn post(&mut self, notice: Notice<Msg>) {
-        self.notices.message(
-            NoticeSource::Window(WindowId::PRIMARY),
-            notice,
-            Instant::now(),
-        );
+        self.notices
+            .message(NoticeSource::Window(self.at), notice, Instant::now());
     }
 
     // ---- 载入 ----
@@ -508,6 +501,8 @@ impl<S: StudioSource> AmeyaApp<S> {
         key: EditorKey,
         cx: &mut AppContext,
         document: DocumentId,
+        context: &Context,
+        update: &mut RuntimeProgramUpdate,
     ) -> Result<(), String> {
         let framework = |error: FrameworkError| format!("界面更新失败：{error}");
         match key {
@@ -516,6 +511,14 @@ impl<S: StudioSource> AmeyaApp<S> {
                 None => self.create_mention(cx),
             },
             EditorKey::CreateMention => self.create_mention(cx),
+            EditorKey::NoteBody => focus(self.paper().body, cx).map_err(framework),
+            EditorKey::Jot => {
+                let target = views::note::existing(self.ui).map(|(entity, _)| entity);
+                if self.ui.note.get_untracked().can_join(target.is_some()) {
+                    self.handle(Msg::Jot(target), cx, context, update);
+                }
+                Ok(())
+            }
             EditorKey::Finish => {
                 // 名称写完，还没有内容时接着写第一段。
                 let next = self.kind().and_then(|kind| {
@@ -612,17 +615,27 @@ impl<S: StudioSource> AmeyaApp<S> {
     }
 
     /// 新内容要等下一次布局才有位置，所以由稍后的唤醒来放置和滚动。
-    fn reveal(&self, cx: &mut AppContext) -> Result<(), FrameworkError> {
-        self.place_mention_menu(cx);
-        let Some(node) = self.ui.unseen.get_untracked() else {
-            return Ok(());
-        };
-        if let (Some(page), Some(node)) =
-            (self.ui.object_page.get_untracked(), node.get_untracked())
-        {
-            cx.scroll_into_view(Entity::from_stable_id(page), node, 0.0)?;
+    fn reveal(
+        &self,
+        windows: &mut HashMap<WindowId, ApplicationWindow>,
+    ) -> Result<(), FrameworkError> {
+        if let Some(window) = windows.get(&self.at) {
+            self.place_mention_menu(window.document.context());
         }
-        self.ui.unseen.set(None);
+        let unseen = self.ui.unseen.get_untracked();
+        self.ui.unseen.set(Vec::new());
+        for window in windows.values_mut() {
+            let cx = window.document.context_mut();
+            for (page, node) in &unseen {
+                // 两扇窗口的节点编号会重复，在这扇窗口的滚动区里才算数。
+                let here = cx.world().is_mounted(*node)
+                    && page != node
+                    && cx.world().is_descendant_or_self(*node, *page);
+                if here {
+                    cx.scroll_into_view(Entity::from_stable_id(*page), *node, 0.0)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1251,82 +1264,158 @@ impl<S: StudioSource> AmeyaApp<S> {
 
     // ---- 命令面板 ----
 
-    fn toggle_palette(&mut self, cx: &mut AppContext) -> Result<(), FrameworkError> {
-        let Some(overlay) = self.surface.as_ref().map(|surface| surface.overlay) else {
-            return Ok(());
-        };
-        if self.palette.is_some() {
-            return self.close_palette(cx);
+    // ---- 搜索与记一笔 ----
+
+    fn overlaid(&self) -> bool {
+        !self.in_mini() && (self.ui.searching.get_untracked() || self.ui.noting.get_untracked())
+    }
+
+    fn in_mini(&self) -> bool {
+        self.mini == Some(self.at)
+    }
+
+    fn finder(&self) -> Finder {
+        if self.in_mini() {
+            self.ui.mini_finder
+        } else {
+            self.ui.finder
         }
-        let items = self.palette_items("", &[]);
-        let Some(document) = cx.world().document_of(overlay.stable_id()) else {
-            return Ok(());
-        };
-        let mounted = cx.mount_view_detached(document, move || views::command_palette(items))?;
-        let entity = Entity::<CommandPalette>::from_stable_id(mounted.roots()[0]);
-        cx.append_child(overlay, entity)?;
-        cx.activate_overlay(overlay, entity)?;
-        self.palette = Some(Palette {
-            entity,
-            query: String::new(),
-            semantic: Vec::new(),
+    }
+
+    fn paper(&self) -> Paper {
+        if self.in_mini() {
+            self.ui.mini_paper
+        } else {
+            self.ui.paper
+        }
+    }
+
+    fn toggle_search(&self) {
+        let open = !self.ui.searching.get_untracked();
+        if open {
+            self.ui.finder.clear();
+            self.ui.noting.set(false);
+        }
+        self.ui.searching.set(open);
+    }
+
+    fn toggle_note(&mut self) -> Result<(), String> {
+        self.project_id()?;
+        let open = !self.ui.noting.get_untracked();
+        if open {
+            self.ui.searching.set(false);
+            // 从一类资料里开始记，多半就是这一类。
+            let shelf = self.ui.shelf.get_untracked();
+            if self.ui.note.get_untracked().is_blank()
+                && self.ui.area.get_untracked() == Area::Library
+                && shelf.kind != Kind::Axiom
+            {
+                self.ui.note.set(NoteForm::blank(shelf));
+            }
+        }
+        self.ui.noting.set(open);
+        Ok(())
+    }
+
+    fn write_note(&mut self, target: Option<EntityRef>) -> Result<AcceptUndo, String> {
+        let note = self.ui.note.get_untracked();
+        let undo = self.studio()?.write_note(
+            &self.project_id()?,
+            ProposalContent {
+                entity_type: note.shelf.kind.slug().into(),
+                entry_type: note.shelf.entry_type.clone(),
+                name: note.title.trim().into(),
+                body: rich_to_stored(&note.body),
+                merge: target,
+                ..ProposalContent::default()
+            },
+        )?;
+        self.ui.note.set(NoteForm::blank(note.shelf));
+        Ok(undo)
+    }
+
+    fn jot(&mut self, target: Option<EntityRef>, cx: &mut AppContext) -> Result<(), String> {
+        let name = self.ui.note.get_untracked().title.trim().to_string();
+        let title = target.as_ref().and_then(|entity| {
+            self.ui
+                .library
+                .with_untracked(|library| title_of(library, entity))
         });
-        Ok(())
-    }
-
-    fn palette_items(&self, query: &str, semantic: &[SearchResult]) -> Vec<CommandPaletteItem> {
-        let recent = self.ui.recent.get_untracked();
-        self.ui
-            .library
-            .with_untracked(|library| palette::items(query, &recent, &objects(library), semantic))
-    }
-
-    fn close_palette(&mut self, cx: &mut AppContext) -> Result<(), FrameworkError> {
-        if let (Some(palette), Some(surface)) = (self.palette.take(), self.surface.as_ref()) {
-            cx.dismiss_overlay(surface.overlay)?;
-            cx.remove_view(palette.entity)?;
+        let undo = self.write_note(target)?;
+        self.reload_touched(&undo)?;
+        let text = match title {
+            Some(title) if undo.merged.is_empty() => format!("「{title}」里已经有这些内容"),
+            Some(title) => format!("已补充「{title}」"),
+            None => format!("已记下「{name}」"),
+        };
+        if undo.created.is_empty() && undo.merged.is_empty() {
+            self.notify(text, ToastTone::Info);
+        } else {
+            self.post(
+                Notice::message(text, ToastTone::Success).action("撤销", Msg::UndoNote(undo)),
+            );
+        }
+        if self.in_mini() {
+            focus(self.ui.mini_paper.title, cx)
+                .map_err(|error| format!("界面更新失败：{error}"))?;
+        } else {
+            self.ui.noting.set(false);
         }
         Ok(())
     }
 
-    fn refresh_palette(&mut self, cx: &mut AppContext) -> Result<(), FrameworkError> {
-        if let Some(open) = &self.palette {
-            let items = self.palette_items(&open.query, &open.semantic);
-            cx.update_component(open.entity, |view, _| {
-                view.items = items;
-                view.selected = 0;
-            })?;
+    /// 只有打开着的档案被改到时才重新读取，否则停在原处。
+    fn reload_touched(&mut self, undo: &AcceptUndo) -> Result<(), String> {
+        self.load_library()?;
+        let Some(current) = self.ui.current() else {
+            return Ok(());
+        };
+        if undo.created.contains(&current) {
+            self.edit(None);
+        } else if undo.merged.iter().any(|edit| edit.entity == current) {
+            self.edit(Some(Selection::Existing(current)));
         }
         Ok(())
     }
 
-    fn palette_event(
-        &mut self,
-        event: CommandPaletteEvent,
-        cx: &mut AppContext,
-        context: &Context,
-    ) -> Result<(), String> {
-        let framework = |error: FrameworkError| format!("命令面板出错：{error}");
-        match event {
-            CommandPaletteEvent::Search(query) => {
-                let query = query.to_string();
-                if let Some(palette) = &mut self.palette {
-                    palette.query = query.clone();
-                    palette.semantic.clear();
-                }
-                self.refresh_palette(cx).map_err(framework)?;
-                self.search_semantic(query, context);
+    /// 记到一半的内容在离开项目前存下来。
+    fn keep_note(&mut self) -> Result<(), String> {
+        if self.ui.note.get_untracked().is_blank() {
+            return Ok(());
+        }
+        self.ui.note.update(|note| {
+            if note.title.trim().is_empty() {
+                note.title = views::untitled(&note.shelf);
             }
-            CommandPaletteEvent::Select(action) => {
-                self.close_palette(cx).map_err(framework)?;
-                if let Some(message) = palette::message(action.as_str()) {
-                    context.dispatch(message);
-                }
-            }
-            CommandPaletteEvent::Dismiss => self.close_palette(cx).map_err(framework)?,
-            CommandPaletteEvent::Navigate(_) => {}
+        });
+        self.write_note(None)?;
+        self.load_library()
+    }
+
+    fn open_mini(&mut self, context: &Context, update: &mut RuntimeProgramUpdate) {
+        if let Some(id) = self.mini {
+            let shown = RuntimeProgramUpdate::present(id);
+            update.window_commands.extend(shown.window_commands);
+            return;
         }
-        Ok(())
+        if std::mem::replace(&mut self.opening_mini, true) {
+            return;
+        }
+        let request = context.windows().create_window(
+            WindowDescriptor {
+                always_on_top: true,
+                role: WindowRole::Tool,
+                ..WindowDescriptor::new("Ameya 小窗")
+            }
+            .tag(MINI)
+            .initial_size(400.0, 560.0)
+            .minimum_size(320.0, 400.0)
+            .persist_key(MINI),
+        );
+        let _ = context.run_task(Task::new(async move {
+            let opened = request.await.map(|_| ());
+            Msg::MiniOpened(opened.map_err(|error| error.to_string()))
+        }));
     }
 
     /// 语义检索是关键词结果的补充，没有索引时不发起请求，也不打扰用户。
@@ -1364,6 +1453,18 @@ impl<S: StudioSource> AmeyaApp<S> {
                 self.post(
                     Notice::message(format!("没能保存：{error}"), ToastTone::Danger)
                         .action("放弃修改", Msg::Revert),
+                );
+                return;
+            }
+        }
+        if message.leaves_project() {
+            if let Err(error) = self.keep_note() {
+                self.post(
+                    Notice::message(
+                        format!("没能存下记到一半的内容：{error}"),
+                        ToastTone::Danger,
+                    )
+                    .action("丢弃", Msg::DropNote),
                 );
                 return;
             }
@@ -1788,25 +1889,44 @@ impl<S: StudioSource> AmeyaApp<S> {
                 self.save_preferences()?;
             }
 
-            Msg::TogglePalette => self
-                .toggle_palette(cx)
-                .map_err(|error| format!("命令面板出错：{error}"))?,
-            Msg::Palette(event) => self.palette_event(event, cx, context)?,
+            Msg::ToggleSearch => self.toggle_search(),
+            Msg::Search(query) => self.search_semantic(query, context),
             Msg::SemanticResults { query, results } => {
-                let current = self
-                    .palette
-                    .as_mut()
-                    .filter(|palette| palette.query == query);
-                if let (Some(palette), Ok(results)) = (current, results) {
-                    palette.semantic = results;
-                    self.refresh_palette(cx)
-                        .map_err(|error| format!("命令面板出错：{error}"))?;
+                if let Ok(results) = results {
+                    self.ui.semantic.set((query, results));
+                }
+            }
+            Msg::FocusSearch => {
+                focus(self.finder().input, cx).map_err(|error| format!("界面更新失败：{error}"))?
+            }
+            Msg::Choose(target) => {
+                self.ui.searching.set(false);
+                if let Some(message) = palette::message(&target) {
+                    self.handle(message, cx, context, update);
                 }
             }
 
-            Msg::CloseWindow => update
-                .window_commands
-                .push(WindowCommand::Close(context.window_id())),
+            Msg::ToggleNote => self.toggle_note()?,
+            Msg::Jot(target) => self.jot(target, cx)?,
+            Msg::DropNote => self
+                .ui
+                .note
+                .update(|note| *note = NoteForm::blank(note.shelf.clone())),
+            Msg::UndoNote(undo) => {
+                self.studio()?.undo_accept(&undo)?;
+                self.reload_touched(&undo)?;
+                self.notify("已撤销", ToastTone::Success);
+            }
+            Msg::OpenMini => self.open_mini(context, update),
+            Msg::MiniOpened(opened) => {
+                self.opening_mini = false;
+                opened.map_err(|error| format!("小窗打不开：{error}"))?;
+            }
+
+            // 窗口在 `update` 里已经认出来了。
+            Msg::At(_, message) => self.perform(*message, cx, context, update)?,
+
+            Msg::CloseWindow => update.window_commands.extend(self.close_all()),
         }
         Ok(())
     }
@@ -1869,11 +1989,37 @@ impl<S: StudioSource> AmeyaApp<S> {
         Ok(())
     }
 
-    fn sync(&mut self, cx: &mut AppContext, context: &Context) {
-        if let Err(error) = self.sync_shell(cx) {
-            self.notify(format!("界面更新失败：{error}"), ToastTone::Danger);
+    fn sync(&mut self, windows: &mut HashMap<WindowId, ApplicationWindow>, context: &Context) {
+        if let Some(window) = windows.get_mut(&context.window_id()) {
+            self.sync_window(window.document.context_mut(), context);
+        }
+    }
+
+    fn sync_window(&mut self, cx: &mut AppContext, context: &Context) {
+        if context.window_id() == WindowId::PRIMARY {
+            if let Err(error) = self.sync_shell(cx) {
+                self.notify(format!("界面更新失败：{error}"), ToastTone::Danger);
+            }
         }
         self.sync_notices(cx, context);
+    }
+
+    /// 两扇窗口看的是同一份状态，开着小窗时一起重画。
+    fn redraw(&self, id: WindowId) -> RuntimeProgramUpdate {
+        if self.mini.is_some() {
+            RuntimeProgramUpdate::redraw_all()
+        } else {
+            RuntimeProgramUpdate::redraw(id)
+        }
+    }
+
+    /// 关闭主窗口就是退出，小窗跟着关。
+    fn close_all(&self) -> Vec<WindowCommand> {
+        self.mini
+            .into_iter()
+            .chain([WindowId::PRIMARY])
+            .map(WindowCommand::Close)
+            .collect()
     }
 
     fn toggle_sidebar(&self, cx: &mut AppContext) -> Result<(), FrameworkError> {
@@ -1891,15 +2037,19 @@ impl<S: StudioSource> AmeyaApp<S> {
     }
 
     fn sync_notices(&mut self, cx: &mut AppContext, context: &Context) {
-        for (_, action) in self.notices.drain() {
-            context.dispatch(action);
+        for (source, action) in self.notices.drain() {
+            context.dispatch(match source {
+                NoticeSource::Window(id) => Msg::At(id, Box::new(action)),
+                _ => action,
+            });
         }
-        if let Some(surface) = &mut self.surface {
+        let id = context.window_id();
+        if let Some(host) = self.hosts.get_mut(&id) {
             let (width, height) = context.content_geometry().logical_size;
             self.notices.sync(
                 cx,
-                &mut surface.notices,
-                WindowId::PRIMARY,
+                host,
+                id,
                 width,
                 height,
                 NoticePlacement {
@@ -1944,7 +2094,10 @@ impl<S: StudioSource> ApplicationState for AmeyaApp<S> {
             keymap_state: KeymapState::default(),
             notices: NoticeCenter::default(),
             surface: None,
-            palette: None,
+            hosts: HashMap::new(),
+            mini: None,
+            opening_mini: false,
+            at: WindowId::PRIMARY,
             confirming: None,
             before_settings: Area::Library,
             system_dark: context.system_appearance() == Some(SystemAppearance::Dark),
@@ -1983,22 +2136,44 @@ impl<S: StudioSource> ApplicationState for AmeyaApp<S> {
         let document = window.document.document();
         let cx = window.document.context_mut();
         let ui = self.ui;
-        let (_, (shell, overlay, breadcrumb, status)) =
-            cx.mount_view_root(document, move || {
+        let id = context.window_id();
+        let mini = context.window_tag() == Some(MINI);
+        let status: StableNodeId = if mini {
+            let (_, status) = cx.mount_view_root(document, move || {
+                let (status, view) = views::mini::window(ui);
+                with_refs(view, status)
+            })?;
+            self.mini = Some(id);
+            status.stable_id()
+        } else {
+            let (_, (shell, breadcrumb, status)) = cx.mount_view_root(document, move || {
                 let refs = views::Refs::new();
                 with_refs(
                     views::shell(ui, refs),
-                    (refs.shell, refs.overlay, refs.breadcrumb, refs.status),
+                    (refs.shell, refs.breadcrumb, refs.status),
                 )
             })?;
-        let status: StableNodeId = status.stable_id();
-        self.surface = Some(Surface {
-            shell,
-            overlay,
-            breadcrumb,
-            notices: NoticeHost::mount(cx, document, status, NOTICE_LAYER)?,
-        });
+            self.surface = Some(Surface { shell, breadcrumb });
+            status.stable_id()
+        };
+        self.hosts
+            .insert(id, NoticeHost::mount(cx, document, status, NOTICE_LAYER)?);
+        self.notices
+            .set_visible(self.hosts.keys().copied().collect(), None);
         for (action, _, _, message) in shortcuts() {
+            if mini {
+                // 小窗里只有搜索和记一笔。
+                let tab = match message {
+                    Msg::ToggleSearch => MiniTab::Search,
+                    Msg::ToggleNote => MiniTab::Note,
+                    _ => continue,
+                };
+                cx.bind_action_handler(action, move |_| {
+                    ui.mini_tab.set(tab);
+                    Ok(())
+                })?;
+                continue;
+            }
             let context = context.clone();
             cx.bind_action_handler(action, move |_| {
                 context.dispatch(message.clone());
@@ -2008,20 +2183,40 @@ impl<S: StudioSource> ApplicationState for AmeyaApp<S> {
         Ok(())
     }
 
+    fn window_closed(&mut self, id: WindowId) {
+        self.hosts.remove(&id);
+        if self.mini == Some(id) {
+            self.mini = None;
+            self.at = WindowId::PRIMARY;
+            self.notices.set_visible(vec![WindowId::PRIMARY], None);
+        }
+    }
+
     fn update(
         &mut self,
         message: Msg,
         windows: &mut HashMap<WindowId, ApplicationWindow>,
         context: &Context,
     ) -> RuntimeProgramUpdate {
-        let id = context.window_id();
-        let mut update = RuntimeProgramUpdate::redraw(id);
+        let (id, message) = match message {
+            Msg::At(id, message) if windows.contains_key(&id) => (id, *message),
+            Msg::At(_, message) => (WindowId::PRIMARY, *message),
+            message => (context.window_id(), message),
+        };
+        let mut update = RuntimeProgramUpdate::default();
+        let id = if self.mini == Some(id) && matches!(message, Msg::Choose(_)) {
+            // 小窗里选中的对象在主窗口打开。
+            update = RuntimeProgramUpdate::present(WindowId::PRIMARY);
+            WindowId::PRIMARY
+        } else {
+            id
+        };
         if let Some(window) = windows.get_mut(&id) {
-            let cx = window.document.context_mut();
-            self.handle(message, cx, context, &mut update);
-            self.sync(cx, context);
+            self.at = id;
+            self.handle(message, window.document.context_mut(), context, &mut update);
         }
-        update
+        self.sync(windows, context);
+        update.merge(self.redraw(id))
     }
 
     fn input_event(
@@ -2029,8 +2224,9 @@ impl<S: StudioSource> ApplicationState for AmeyaApp<S> {
         id: WindowId,
         input: RoutedInput<'_>,
         windows: &mut HashMap<WindowId, ApplicationWindow>,
-        _: &Context,
+        context: &Context,
     ) -> Result<RuntimeProgramUpdate, FrameworkError> {
+        self.at = id;
         let Some(window) = windows.get_mut(&id) else {
             return Ok(RuntimeProgramUpdate::default());
         };
@@ -2043,36 +2239,37 @@ impl<S: StudioSource> ApplicationState for AmeyaApp<S> {
                 self.save_at = Some(Instant::now() + AUTOSAVE);
             }
             let escape = key.is_pressed() && key.logical.0.as_ref() == "Escape";
-            if escape && !input.disposition.handled && self.palette.is_none() {
+            if escape && !input.disposition.handled && !self.in_mini() {
                 if self.ui.writing.with_untracked(Option::is_some) {
                     self.abandon(cx, document)?;
-                    return Ok(RuntimeProgramUpdate::redraw(id));
+                    return Ok(self.redraw(id));
                 }
                 if self.ui.area.get_untracked() == Area::Audit && self.ui.keeping.get_untracked() {
                     self.ui.keeping.set(false);
-                    return Ok(RuntimeProgramUpdate::redraw(id));
+                    return Ok(self.redraw(id));
                 }
                 if self.ui.batch.with_untracked(Option::is_some) {
                     self.ui.batch.set(None);
-                    return Ok(RuntimeProgramUpdate::redraw(id));
+                    return Ok(self.redraw(id));
                 }
                 if !self.ui.picked.with_untracked(Vec::is_empty) {
                     self.ui.clear_picked();
-                    return Ok(RuntimeProgramUpdate::redraw(id));
+                    return Ok(self.redraw(id));
                 }
             }
         }
         if let Some(key) = self.ui.editor_key.get_untracked() {
             self.ui.editor_key.set(None);
-            if let Err(error) = self.editor_key(key, cx, document) {
+            let mut update = self.redraw(id);
+            if let Err(error) = self.editor_key(key, cx, document, context, &mut update) {
                 self.notify(error, ToastTone::Danger);
             }
-            return Ok(RuntimeProgramUpdate::redraw(id));
+            return Ok(update);
         }
         let keys = cx.document_key_context(document, KeyContext::new(["ameya"]));
         let matched = match &input.event.payload {
-            // 打开的命令面板会拦下全部按键，这里让同一快捷键仍能关掉它。
-            InputPayload::Key(key) if self.palette.is_some() => cx.dispatch_keymap_key(
+            // 打开的对话框会拦下全部按键，这里让同一快捷键仍能关掉它。
+            InputPayload::Key(key) if self.overlaid() => cx.dispatch_keymap_key(
                 &self.keymap,
                 &mut self.keymap_state,
                 &self.registry,
@@ -2089,7 +2286,9 @@ impl<S: StudioSource> ApplicationState for AmeyaApp<S> {
             ),
         };
         Ok(if matched.is_ok_and(|matched| matched.consumed()) {
-            RuntimeProgramUpdate::redraw(id)
+            self.redraw(id)
+        } else if self.mini.is_some() {
+            RuntimeProgramUpdate::redraw_all()
         } else {
             RuntimeProgramUpdate::default()
         })
@@ -2125,12 +2324,16 @@ impl<S: StudioSource> ApplicationState for AmeyaApp<S> {
         _: &mut HashMap<WindowId, ApplicationWindow>,
         context: &Context,
     ) -> RuntimeProgramUpdate {
-        if self.ui.dirty() {
+        let commands = if id != WindowId::PRIMARY {
+            vec![WindowCommand::Close(id)]
+        } else if self.ui.dirty() || !self.ui.note.get_untracked().is_blank() {
             context.dispatch(Msg::CloseWindow);
             return RuntimeProgramUpdate::default();
-        }
+        } else {
+            self.close_all()
+        };
         RuntimeProgramUpdate {
-            window_commands: vec![WindowCommand::Close(id)],
+            window_commands: commands,
             ..RuntimeProgramUpdate::default()
         }
     }
@@ -2154,10 +2357,8 @@ impl<S: StudioSource> ApplicationState for AmeyaApp<S> {
     ) -> RuntimeProgramUpdate {
         if self.reveal_at.is_some_and(|at| at <= now) {
             self.reveal_at = None;
-            if let Some(window) = windows.get_mut(&context.window_id()) {
-                if let Err(error) = self.reveal(window.document.context_mut()) {
-                    self.notify(format!("界面更新失败：{error}"), ToastTone::Danger);
-                }
+            if let Err(error) = self.reveal(windows) {
+                self.notify(format!("界面更新失败：{error}"), ToastTone::Danger);
             }
             return RuntimeProgramUpdate::redraw_all();
         }
@@ -2177,12 +2378,21 @@ impl<S: StudioSource> ApplicationState for AmeyaApp<S> {
         if self.save_at.is_none() && self.autosaves() {
             self.save_at = Some(Instant::now() + AUTOSAVE);
         }
-        let unseen = self.ui.unseen.with_untracked(Option::is_some) || self.mention_unplaced();
+        let unseen = !self.ui.unseen.with_untracked(Vec::is_empty) || self.mention_unplaced();
         if self.reveal_at.is_none() && unseen {
             self.reveal_at = Some(Instant::now() + LAYOUT);
         }
-        self.sync(window.document.context_mut(), context);
+        self.sync_window(window.document.context_mut(), context);
     }
+}
+
+fn focus(node: NodeRef, cx: &mut AppContext) -> Result<(), FrameworkError> {
+    if let Some(id) = node.get_untracked() {
+        if let Some(document) = cx.world().document_of(id) {
+            cx.focus_node(document, id)?;
+        }
+    }
+    Ok(())
 }
 
 fn newly_finished(old: &[AiJob], new: &[AiJob]) -> Vec<AiJob> {
@@ -2227,7 +2437,8 @@ fn file_stem(name: &str) -> String {
 
 fn shortcuts() -> Vec<(&'static str, &'static str, &'static str, Msg)> {
     vec![
-        ("palette.toggle", "搜索与命令", "k", Msg::TogglePalette),
+        ("search.toggle", "搜索与命令", "k", Msg::ToggleSearch),
+        ("note.toggle", "记一笔", "n", Msg::ToggleNote),
         ("editor.save", "保存", "s", Msg::Save),
         ("sidebar.toggle", "切换侧栏", "b", Msg::ToggleSidebar),
         ("go.audit", "检查", "1", Msg::Go(Area::Audit)),
@@ -2250,7 +2461,7 @@ fn registry() -> ActionRegistry {
 fn keymap() -> Keymap {
     Keymap::new(shortcuts().into_iter().map(|(action, _, key, _)| {
         let binding = KeyBinding::new(action, CapturedStroke::new(key, KeyModifiers::primary()));
-        if action == "palette.toggle" {
+        if ["search.toggle", "note.toggle"].contains(&action) {
             binding
         } else {
             binding.when(ContextPredicate::always().none_of([CONTEXT_MODAL]))

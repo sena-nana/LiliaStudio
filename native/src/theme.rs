@@ -134,7 +134,7 @@ fn light_palette(accent: AccentRamp) -> SemanticPalette {
         accent_text: accent.text,
         focus_surface: accent.focus,
         focus_border: SemanticColor::rgb8(148, 142, 132),
-        focus_text: SemanticColor::rgb8(255, 255, 255),
+        focus_text: SemanticColor::rgb8(31, 30, 27),
         highlight: accent.base,
         highlight_hover: SemanticColor::rgb8(25, 97, 83),
         highlight_pressed: accent.strong,

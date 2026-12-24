@@ -10,6 +10,7 @@
 //! 链接地址和 `@` 引用的目标在 RichText 里只有编号，由进程内的登记表对应。
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::sync::{Mutex, MutexGuard};
 
 use ameya_core::domain::{
@@ -18,7 +19,7 @@ use ameya_core::domain::{
 };
 use nana_ui::core::RichLabelStyle;
 use nana_ui::runtime::rich::{
-    RichObject, RichSpanStyle, RichText, RichTextBuilder, OBJECT_REPLACEMENT,
+    PaintColor, RichObject, RichSpanStyle, RichText, RichTextBuilder, OBJECT_REPLACEMENT,
 };
 use serde_json::{json, Value};
 
@@ -97,6 +98,14 @@ const UNTINTED: MentionColors = MentionColors {
 pub struct MentionColors {
     pub text: [f32; 4],
     pub underline: [f32; 4],
+}
+
+/// 给搜索命中的文字加底色。
+pub fn mark_matches(text: &mut RichText, ranges: Vec<Range<usize>>, background: [f32; 4]) {
+    let mark = RichSpanStyle::new().background_color(PaintColor::srgb(background));
+    for range in ranges {
+        text.apply_span(range, &mark);
+    }
 }
 
 fn mention_style(colors: MentionColors) -> RichLabelStyle {

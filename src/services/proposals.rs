@@ -355,6 +355,16 @@ impl KnownObjects {
         self.0.iter().find(|known| known.entity == *entity)
     }
 
+    /// 名称或别名就是这个词的对象，名称相同的优先。
+    pub fn named(&self, name: &str) -> Option<(&EntityRef, &str)> {
+        let name = folded(name);
+        self.0
+            .iter()
+            .find(|known| known.names.first() == Some(&name))
+            .or_else(|| self.0.iter().find(|known| known.names.contains(&name)))
+            .map(|known| (&known.entity, known.title.as_str()))
+    }
+
     /// 同类而且名称完全相同的唯一一个对象。
     fn same(&self, content: &ProposalContent) -> Option<&Known> {
         let name = folded(&content.name);
@@ -518,7 +528,7 @@ pub fn revise(
 // ---- 加入资料 ----
 
 /// 一次加入所做的全部改动，用来整体撤销。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct AcceptUndo {
     proposals: Vec<String>,
     pub created: Vec<EntityRef>,
@@ -527,11 +537,7 @@ pub struct AcceptUndo {
 
 pub fn accept(connection: &Connection, ids: &[String]) -> rusqlite::Result<AcceptUndo> {
     let repository = ProposalRepository::new(connection);
-    let mut undo = AcceptUndo {
-        proposals: Vec::new(),
-        created: Vec::new(),
-        merged: Vec::new(),
-    };
+    let mut undo = AcceptUndo::default();
     for id in ids {
         let Some(proposal) = repository
             .get(id)?
@@ -539,37 +545,63 @@ pub fn accept(connection: &Connection, ids: &[String]) -> rusqlite::Result<Accep
         else {
             continue;
         };
-        let mut content = proposal.content;
-        let target = match content.merge.take() {
-            Some(target) => is_alive(connection, &target)?.then_some(target),
-            None => None,
-        };
-        match target {
-            Some(target) => {
-                content.entity_type.clone_from(&target.entity_type);
-                let added = object_content(&proposal.project_id, &content);
-                undo.merged
-                    .extend(edit_reversibly(connection, &target, |snapshot| {
-                        merge(&mut snapshot.content, added);
-                    })?);
-            }
-            None => {
-                let snapshot = ObjectSnapshot {
-                    content: object_content(&proposal.project_id, &content),
-                    links: Vec::new(),
-                };
-                undo.created.push(write_object(
-                    connection,
-                    None,
-                    snapshot,
-                    VersionSource::Edit,
-                )?);
-            }
-        }
+        add(
+            connection,
+            &proposal.project_id,
+            proposal.content,
+            &mut undo,
+        )?;
         undo.proposals.push(proposal.id);
     }
     repository.set_status(&undo.proposals, ProposalStatus::Accepted)?;
     Ok(undo)
+}
+
+/// 直接写入一条内容，不经过待确认。
+pub fn jot(
+    connection: &Connection,
+    project_id: &str,
+    content: ProposalContent,
+) -> rusqlite::Result<AcceptUndo> {
+    let mut undo = AcceptUndo::default();
+    add(connection, project_id, content, &mut undo)?;
+    Ok(undo)
+}
+
+/// 补充到指定的对象，它不在了就新建。
+fn add(
+    connection: &Connection,
+    project_id: &str,
+    mut content: ProposalContent,
+    undo: &mut AcceptUndo,
+) -> rusqlite::Result<()> {
+    let target = match content.merge.take() {
+        Some(target) => is_alive(connection, &target)?.then_some(target),
+        None => None,
+    };
+    match target {
+        Some(target) => {
+            content.entity_type.clone_from(&target.entity_type);
+            let added = object_content(project_id, &content);
+            undo.merged
+                .extend(edit_reversibly(connection, &target, |snapshot| {
+                    merge(&mut snapshot.content, added);
+                })?);
+        }
+        None => {
+            let snapshot = ObjectSnapshot {
+                content: object_content(project_id, &content),
+                links: Vec::new(),
+            };
+            undo.created.push(write_object(
+                connection,
+                None,
+                snapshot,
+                VersionSource::Edit,
+            )?);
+        }
+    }
+    Ok(())
 }
 
 /// 新建的对象进回收站，补充的内容退回原样，待确认的内容重新列出。

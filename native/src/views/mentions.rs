@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 
 use ameya_core::domain::relation::EntityRef;
+use nana_ui::runtime::ComponentView as _;
 use nana_ui::{
     code_editor::{RichTextEditor, RichTextEditorEvent},
     css,
@@ -11,8 +12,8 @@ use nana_ui::{
     runtime::{
         rich::{RichText, OBJECT_REPLACEMENT},
         view::{
-            column, computed, each, node_ref, on_mount, row, signal, theme_signal, when, widget,
-            AnyView, Computed, IntoView, StorePath,
+            column, computed, each, node_ref, on_mount, row, signal, theme_signal, untrack, when,
+            widget, AnyView, Computed, El, IntoView, NodeRef, StorePath,
         },
         Activate, AppContext, Entity, LengthSpec, SemanticColorRole, StableNodeId, Stack, Text,
     },
@@ -45,6 +46,8 @@ pub struct Mention {
     pub query: String,
     pub selected: usize,
     pub dismissed: bool,
+    /// 正在写的对象，不能引用自己。
+    pub own: Option<EntityRef>,
 }
 
 impl Mention {
@@ -64,6 +67,7 @@ impl Mention {
             query: query.to_lowercase(),
             selected: 0,
             dismissed: false,
+            own: None,
         })
     }
 }
@@ -78,7 +82,7 @@ pub fn candidates(ui: Ui) -> Vec<Candidate> {
     let Some(mention) = ui.mention.get().filter(|mention| !mention.dismissed) else {
         return Vec::new();
     };
-    let found = matching(ui, &mention.query);
+    let found = matching(ui, &mention.query, mention.own.as_ref());
     // 没有同名对象时，最后一行用这段文字新建。
     let fresh = !mention.typed.is_empty() && found.iter().all(|row| row.title != mention.typed);
     let mut rows: Vec<_> = found
@@ -108,6 +112,19 @@ pub fn linkable(ui: Ui) -> Names {
             current.as_ref(),
         )
     })
+}
+
+/// 菜单是否展开着。
+pub fn choosing(ui: Ui) -> bool {
+    ui.mention_place.get_untracked().is_some() && !untrack(|| candidates(ui)).is_empty()
+}
+
+pub fn dismiss(ui: Ui) {
+    ui.mention.update(|mention| {
+        if let Some(mention) = mention {
+            mention.dismissed = true;
+        }
+    });
 }
 
 /// 键盘选中的对象，选中的是“新建”时为空。
@@ -145,7 +162,6 @@ pub fn register(ui: Ui, field: &'static str, id: StableNodeId, cx: &mut AppConte
 
 /// 正文的一段。平时只有文字，点进来才出现边框和字段名。
 pub fn passage(ui: Ui, name: &'static str, content: impl StorePath<Value = RichText>) -> AnyView {
-    let theme = theme_signal();
     let node = node_ref();
     let frame = node_ref();
     let here = computed(move || {
@@ -156,52 +172,17 @@ pub fn passage(ui: Ui, name: &'static str, content: impl StorePath<Value = RichT
         })
     });
     on_mount(move |cx| {
-        let Some(id) = node.get_untracked() else {
-            return;
-        };
-        let entity = Entity::<RichTextEditor>::from_stable_id(id);
-        let _ = cx.on_key(entity, move |key| {
-            here.get() && key.is_pressed() && menu_key(ui, key)
-        });
-        register(ui, name, id, cx);
-    });
-    let editor = widget(
-        RichTextEditor::new("")
-            .accessible_name(name)
-            .style(super::reading_style()),
-    )
-    .node_ref(node)
-    .bind(move |view| {
-        let colors = theme.with(|theme| colors(theme));
-        let value = tint_mentions(&content.get(), colors);
-        if view.value != value {
-            view.value = value;
-        }
-    })
-    .on_cx(move |view, event: &RichTextEditorEvent, cx| {
-        match event {
-            RichTextEditorEvent::Changed(_) => {
-                end_headings_at_line_breaks(&mut view.value);
-                content.set(untint_mentions(&view.value));
-            }
-            RichTextEditorEvent::ObjectActivated { id, .. } if !here.get() || ui.entering.get() => {
-                if let Some(target) = mentioned(*id) {
-                    cx.dispatch_program_all(Msg::Open(target));
-                }
-            }
-            _ => {}
-        }
-        ui.mention_editor.set(node.get_untracked());
-        ui.mention_frame.set(frame.get_untracked());
-        track(ui, Mention::at(view.value.text(), view.selection()));
-    });
-    let options = computed(move || {
-        if here.get() {
-            candidates(ui)
-        } else {
-            Vec::new()
+        if let Some(id) = node.get_untracked() {
+            register(ui, name, id, cx);
         }
     });
+    let prose = Prose {
+        name,
+        node,
+        frame,
+        page: ui.object_page,
+        here,
+    };
     let names = computed(move || {
         if here.get() {
             linkable(ui)
@@ -211,6 +192,7 @@ pub fn passage(ui: Ui, name: &'static str, content: impl StorePath<Value = RichT
     });
     let found = computed(move || names.with(|names| content.with(|content| names.find(content))));
     let empty = move || !here.get() && content.with(RichText::is_empty);
+    let own = move || ui.current();
     writing(
         ui,
         name,
@@ -230,29 +212,132 @@ pub fn passage(ui: Ui, name: &'static str, content: impl StorePath<Value = RichT
             *stack = stack.clone().border(color, HAIRLINE);
         })
         .children((
-            editor,
+            prose.editor(ui, content, own, |_| false),
             when(empty, move || placeholder(name)),
             when(move || here.get(), move || legend(name)),
             when(
                 move || !found.with(Vec::is_empty),
                 move || name_hint(name, found),
             ),
-            when(
-                move || !options.with(Vec::is_empty) && ui.mention_place.with(Option::is_some),
-                move || menu(ui, options),
-            ),
+            prose.menu(ui),
         )),
     )
     .into_any()
 }
 
+/// 从外面换掉编辑器里的文字，光标留在新文字的范围内。
+pub fn replace_text(view: &mut RichTextEditor, value: RichText) {
+    let mut next = view.clone();
+    next.value = value;
+    view.reconcile(next);
+}
+
+/// 能输入 `@` 的一段文字。
+#[derive(Clone, Copy)]
+pub struct Prose {
+    pub name: &'static str,
+    pub node: NodeRef,
+    /// 菜单相对它定位。
+    pub frame: NodeRef,
+    /// 所在的滚动区。
+    pub page: NodeRef,
+    /// 焦点是否在这一段里。
+    pub here: Computed<bool>,
+}
+
+impl Prose {
+    /// 菜单没有用到的按键交给 `keys`，返回真就不再输入。
+    pub fn editor(
+        self,
+        ui: Ui,
+        content: impl StorePath<Value = RichText>,
+        own: impl Fn() -> Option<EntityRef> + Send + 'static,
+        keys: impl Fn(&KeyInput) -> bool + Send + 'static,
+    ) -> El<RichTextEditor> {
+        let Self {
+            name,
+            node,
+            frame,
+            here,
+            ..
+        } = self;
+        let theme = theme_signal();
+        on_mount(move |cx| {
+            if let Some(id) = node.get_untracked() {
+                let entity = Entity::<RichTextEditor>::from_stable_id(id);
+                let _ = cx.on_key(entity, move |key| {
+                    here.get() && key.is_pressed() && (menu_key(ui, key) || keys(key))
+                });
+            }
+        });
+        widget(
+            RichTextEditor::new("")
+                .accessible_name(name)
+                .style(super::reading_style()),
+        )
+        .node_ref(node)
+        .bind(move |view| {
+            let colors = theme.with(|theme| colors(theme));
+            let value = tint_mentions(&content.get(), colors);
+            if view.value != value {
+                replace_text(view, value);
+            }
+        })
+        .on_cx(move |view, event: &RichTextEditorEvent, cx| {
+            match event {
+                RichTextEditorEvent::Changed(_) => {
+                    end_headings_at_line_breaks(&mut view.value);
+                    content.set(untint_mentions(&view.value));
+                }
+                RichTextEditorEvent::ObjectActivated { id, .. }
+                    if !here.get() || ui.entering.get() =>
+                {
+                    if let Some(target) = mentioned(*id) {
+                        cx.dispatch_program_all(Msg::Open(target));
+                    }
+                }
+                _ => {}
+            }
+            ui.mention_editor.set(node.get_untracked());
+            ui.mention_frame.set(frame.get_untracked());
+            let mention = Mention::at(view.value.text(), view.selection());
+            track(
+                ui,
+                mention.map(|mention| Mention {
+                    own: own(),
+                    ..mention
+                }),
+            );
+        })
+    }
+
+    pub fn menu(self, ui: Ui) -> impl IntoView {
+        let Self { here, page, .. } = self;
+        let options = computed(move || {
+            if here.get() {
+                candidates(ui)
+            } else {
+                Vec::new()
+            }
+        });
+        when(
+            move || !options.with(Vec::is_empty) && ui.mention_place.with(Option::is_some),
+            move || menu(ui, page, options),
+        )
+    }
+}
+
 /// 空段落在原位写明是哪一段。
 fn placeholder(name: &'static str) -> impl IntoView {
-    let mut style = super::reading_style();
-    style.set_foreground(Some(SemanticColorRole::Faint));
     row()
         .css(css! { position: absolute; left: 0; right: 0; top: 0; padding: theme(space-md) theme(space-xxxl); pointer-events: none; })
-        .children(widget(Text::new(name).style(style)))
+        .children(faint(name))
+}
+
+pub fn faint(name: &'static str) -> impl IntoView {
+    let mut style = super::reading_style();
+    style.set_foreground(Some(SemanticColorRole::Faint));
+    widget(Text::new(name).style(style))
 }
 
 /// 压在上边框右侧的字段名，不占正文的位置。
@@ -294,8 +379,8 @@ fn name_hint(field: &'static str, found: Computed<Vec<FoundName>>) -> impl IntoV
         )
 }
 
-fn menu(ui: Ui, options: Computed<Vec<Candidate>>) -> impl IntoView {
-    ui.unseen.set(Some(ui.mention_menu));
+fn menu(ui: Ui, page: NodeRef, options: Computed<Vec<Candidate>>) -> impl IntoView {
+    ui.reveal(page, ui.mention_menu);
     let selected = move || {
         ui.mention
             .with(|item| item.as_ref().map_or(0, |m| m.selected))

@@ -23,13 +23,14 @@ use ameya_core::{
         prompts::PromptTemplate,
         rag::RagIndexStatus,
         relation_workspace::RelationSuggestion,
+        search::SearchResult,
     },
     studio::{Diagnostics, ThemePreference},
 };
 use nana_ui::{
     icons_tabler as tabler,
     runtime::{
-        view::{signal, store, NodeRef, Signal, Store, StorePath},
+        view::{signal, store, watch_effect, NodeRef, Signal, Store, StorePath},
         Icon, StableNodeId, StatusTone,
     },
     GraphViewport,
@@ -38,8 +39,8 @@ use nana_ui::{
 use crate::views::mentions::Mention;
 use crate::{
     forms::{
-        AxiomForm, CharacterForm, EntryForm, EventForm, Forms, ProjectForm, ProvidersForm,
-        RelationForm, TemplateForm, TraitForm, DEFAULT_ENTRY_TYPE, ENTRY_STATUSES,
+        AxiomForm, CharacterForm, EntryForm, EventForm, Forms, NoteForm, ProjectForm,
+        ProvidersForm, RelationForm, TemplateForm, TraitForm, DEFAULT_ENTRY_TYPE, ENTRY_STATUSES,
     },
     message::{Confirmation, Msg},
 };
@@ -341,6 +342,55 @@ pub enum EditorKey {
     CreateMention,
     /// 写完名称。
     Finish,
+    /// 记一笔时写完名称，接着写正文。
+    NoteBody,
+    Jot,
+}
+
+/// 小窗里显示哪一半。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MiniTab {
+    Search,
+    Note,
+}
+
+/// 一处搜索，主窗口和小窗各有一处。
+#[derive(Clone, Copy)]
+pub struct Finder {
+    pub query: Signal<String>,
+    pub selected: Signal<usize>,
+    pub input: NodeRef,
+}
+
+impl Finder {
+    fn new() -> Self {
+        Self {
+            query: signal(String::new()),
+            selected: signal(0),
+            input: signal(None),
+        }
+    }
+
+    pub fn clear(&self) {
+        self.query.set(String::new());
+        self.selected.set(0);
+    }
+}
+
+/// 记一笔的两处输入。草稿只有一份，主窗口和小窗写的是同一份。
+#[derive(Clone, Copy)]
+pub struct Paper {
+    pub title: NodeRef,
+    pub body: NodeRef,
+}
+
+impl Paper {
+    fn new() -> Self {
+        Self {
+            title: signal(None),
+            body: signal(None),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -411,8 +461,8 @@ pub struct Ui {
     pub mention_menu: NodeRef,
     /// 正在输入 `@` 的那一段。
     pub mention_editor: NodeRef,
-    /// 刚打开、还没滚进视野的内容。
-    pub unseen: Signal<Option<NodeRef>>,
+    /// 刚打开、还没滚进视野的内容，前一项是它所在的滚动区。
+    pub unseen: Signal<Vec<(StableNodeId, StableNodeId)>>,
     /// 就地展开的表单。
     pub open_form: NodeRef,
     pub mention: Signal<Option<Mention>>,
@@ -459,6 +509,17 @@ pub struct Ui {
     pub backups: Signal<Vec<Backup>>,
     pub diagnostics: Signal<Option<Diagnostics>>,
     pub theme: Signal<ThemePreference>,
+
+    pub searching: Signal<bool>,
+    pub finder: Finder,
+    pub mini_finder: Finder,
+    /// 按意思找到的结果，以及它们对应的输入。
+    pub semantic: Signal<(String, Vec<SearchResult>)>,
+    pub noting: Signal<bool>,
+    pub note: Store<NoteForm>,
+    pub paper: Paper,
+    pub mini_paper: Paper,
+    pub mini_tab: Signal<MiniTab>,
 
     pub project_form: Store<ProjectForm>,
     pub project_dialog: Signal<bool>,
@@ -513,7 +574,7 @@ impl Ui {
             object_page: signal(None),
             mention_menu: signal(None),
             mention_editor: signal(None),
-            unseen: signal(None),
+            unseen: signal(Vec::new()),
             open_form: signal(None),
             mention: signal(None),
             mention_frame: signal(None),
@@ -552,6 +613,15 @@ impl Ui {
             backups: signal(Vec::new()),
             diagnostics: signal(None),
             theme: signal(ThemePreference::System),
+            searching: signal(false),
+            finder: Finder::new(),
+            mini_finder: Finder::new(),
+            semantic: signal((String::new(), Vec::new())),
+            noting: signal(false),
+            note: store(NoteForm::blank(Shelf::of(Kind::Entry))),
+            paper: Paper::new(),
+            mini_paper: Paper::new(),
+            mini_tab: signal(MiniTab::Search),
             project_form: store(ProjectForm::default()),
             project_dialog: signal(false),
             confirming: signal(false),
@@ -572,6 +642,15 @@ impl Ui {
         for value in [self.facet, self.tag, self.sort] {
             value.set(Some("".into()));
         }
+    }
+
+    /// 建好并排好版后把 `node` 滚进 `page` 的可见范围。
+    pub fn reveal(self, page: NodeRef, node: NodeRef) {
+        watch_effect(move || {
+            if let (Some(page), Some(node)) = (page.get(), node.get()) {
+                self.unseen.update(|unseen| unseen.push((page, node)));
+            }
+        });
     }
 
     pub fn clear_picked(&self) {
@@ -958,10 +1037,9 @@ pub fn statement(subject: &str, predicate: &str, object: &str) -> String {
         .join(" ")
 }
 
-/// 名称或别名包含 `query` 的对象，名称以它开头的排在前面。规则没有名称，当前对象不列出。
+/// 名称或别名包含 `query` 的对象，名称以它开头的排在前面。规则没有名称，`own` 是正在写的对象，都不列出。
 /// `query` 须为小写。
-pub fn matching(ui: Ui, query: &str) -> Vec<ObjectRow> {
-    let current = ui.current();
+pub fn matching(ui: Ui, query: &str, own: Option<&EntityRef>) -> Vec<ObjectRow> {
     ui.library.with(|library| {
         let alias = |entity: &EntityRef| {
             library.characters.iter().any(|character| {
@@ -974,7 +1052,7 @@ pub fn matching(ui: Ui, query: &str) -> Vec<ObjectRow> {
         };
         let mut found: Vec<_> = objects(library)
             .into_iter()
-            .filter(|row| row.kind != Kind::Axiom && Some(&row.entity) != current.as_ref())
+            .filter(|row| row.kind != Kind::Axiom && Some(&row.entity) != own)
             .filter(|row| row.title.to_lowercase().contains(query) || alias(&row.entity))
             .collect();
         found.sort_by_key(|row| !row.title.to_lowercase().starts_with(query));

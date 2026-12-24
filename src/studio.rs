@@ -35,7 +35,7 @@ use crate::{
         event::{Event, EventDraft, EventParticipantDraft, EventRepository},
         object_ref::{FieldLink, ObjectRef},
         project::{Project, ProjectDraft, ProjectRepository},
-        proposal::{Proposal, ProposalRepository, ProposalStatus},
+        proposal::{Proposal, ProposalContent, ProposalRepository, ProposalStatus},
         relation::{EntityRef, Relation, RelationDraft, RelationRepository},
     },
     services::{
@@ -61,7 +61,7 @@ use crate::{
             reset_builtin_prompt_templates, save_prompt_template, PromptTemplate,
             PromptTemplateDraft,
         },
-        proposals::{accept, propose, revise, split, undo_accept, AcceptUndo, ImportReport},
+        proposals::{accept, jot, propose, revise, split, undo_accept, AcceptUndo, ImportReport},
         rag::{
             chunks_requiring_embedding, embedding_index_status, index_project_chunks,
             load_vector_candidates_for_model, rank_vector_candidates, upsert_embedding,
@@ -804,6 +804,18 @@ impl Studio {
 
     pub fn undo_accept(&self, undo: &AcceptUndo) -> Result<(), String> {
         self.write(|connection| undo_accept(connection, undo))
+    }
+
+    /// 记下一条内容：`merge` 指明已有对象时接在它后面，否则新建。
+    pub fn write_note(
+        &self,
+        project_id: &str,
+        content: ProposalContent,
+    ) -> Result<AcceptUndo, String> {
+        if content.name.trim().is_empty() {
+            return Err("第一行写名称".into());
+        }
+        self.write(|connection| jot(connection, project_id, content))
     }
 
     pub fn dismiss_proposals(&self, ids: &[String]) -> Result<(), String> {

@@ -1,22 +1,41 @@
-//! Ctrl+K：同一个输入框既找对象也执行命令。
+//! 搜索的结果：同一个输入框既找对象也执行命令。
 
 use ameya_core::{
     domain::relation::EntityRef,
     services::{library::LibraryProjectSnapshot, search::SearchResult},
 };
-use nana_ui::runtime::CommandPaletteItem;
 
 use crate::{
     message::Msg,
-    ui::{entity_key, parse_entity, Area, ObjectRow, SettingsPage, Shelf},
+    ui::{parse_entity, Area, ObjectRow, SettingsPage, Shelf},
 };
 
-const OBJECT_PREFIX: &str = "open:";
 const OBJECT_LIMIT: usize = 12;
 const RECENT_LIMIT: usize = 8;
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Target {
+    Object(EntityRef),
+    Command(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Found {
+    pub target: Target,
+    pub label: String,
+    /// 快捷键，或者为什么找到它。
+    pub hint: Option<&'static str>,
+}
+
 fn commands() -> Vec<(String, String, Option<&'static str>, Msg)> {
     let mut commands = vec![
+        (
+            "note.new".into(),
+            "记一笔".into(),
+            Some("Ctrl N"),
+            Msg::ToggleNote,
+        ),
+        ("window.mini".into(), "打开小窗".into(), None, Msg::OpenMini),
         (
             "project.new".into(),
             "新建项目".into(),
@@ -63,63 +82,74 @@ fn commands() -> Vec<(String, String, Option<&'static str>, Msg)> {
     commands
 }
 
-pub fn message(action: &str) -> Option<Msg> {
-    if let Some(key) = action.strip_prefix(OBJECT_PREFIX) {
-        return parse_entity(key).map(Msg::Open);
+pub fn message(target: &Target) -> Option<Msg> {
+    match target {
+        Target::Object(entity) => Some(Msg::Open(entity.clone())),
+        Target::Command(id) => commands()
+            .into_iter()
+            .find(|(command, ..)| command == id)
+            .map(|(.., message)| message),
     }
-    commands()
-        .into_iter()
-        .find(|(id, ..)| id == action)
-        .map(|(.., message)| message)
 }
 
 /// 还没输入时先列最近打开的对象。标题命中排在正文命中之前；语义结果补在后面，
 /// 不重复列出。文字对不上的只有语义结果，所以只给它写明原因。
-pub fn items(
+pub fn objects_found(
     query: &str,
     recent: &[EntityRef],
     objects: &[ObjectRow],
     semantic: &[SearchResult],
-) -> Vec<CommandPaletteItem> {
+) -> Vec<Found> {
     let query = query.trim().to_lowercase();
-    let object =
-        |key: String, title: &str| CommandPaletteItem::new(format!("{OBJECT_PREFIX}{key}"), title);
-    let mut items = Vec::new();
+    let object = |entity: &EntityRef, title: &str, hint| Found {
+        target: Target::Object(entity.clone()),
+        label: title.into(),
+        hint,
+    };
     if query.is_empty() {
         let open = |entity: &EntityRef| objects.iter().find(|row| row.entity == *entity);
-        for row in recent.iter().filter_map(open).take(RECENT_LIMIT) {
-            items.push(object(entity_key(&row.entity), &row.title));
-        }
-    } else {
-        let (mut titles, mut texts) = (Vec::new(), Vec::new());
-        for row in objects {
-            if row.title.to_lowercase().contains(&query) {
-                titles.push(row);
-            } else if row.text.contains(&query) {
-                texts.push(row);
-            }
-        }
-        let matched: Vec<_> = titles.into_iter().chain(texts).take(OBJECT_LIMIT).collect();
-        for row in &matched {
-            items.push(object(entity_key(&row.entity), &row.title));
-        }
-        for result in semantic {
-            let key = format!("{}:{}", result.entity_type, result.entity_id);
-            if !matched.iter().any(|row| entity_key(&row.entity) == key) {
-                items.push(object(key, &result.title).category("语义相关"));
-            }
+        return recent
+            .iter()
+            .filter_map(open)
+            .take(RECENT_LIMIT)
+            .map(|row| object(&row.entity, &row.title, None))
+            .collect();
+    }
+    let (mut titles, mut texts) = (Vec::new(), Vec::new());
+    for row in objects {
+        if row.title.to_lowercase().contains(&query) {
+            titles.push(row);
+        } else if row.text.contains(&query) {
+            texts.push(row);
         }
     }
-    for (id, label, shortcut, _) in commands() {
-        if query.is_empty() || label.to_lowercase().contains(&query) {
-            let mut item = CommandPaletteItem::new(id, label);
-            if let Some(shortcut) = shortcut {
-                item = item.shortcut(shortcut);
-            }
-            items.push(item);
+    let mut found: Vec<_> = titles
+        .into_iter()
+        .chain(texts)
+        .take(OBJECT_LIMIT)
+        .map(|row| object(&row.entity, &row.title, None))
+        .collect();
+    for result in semantic {
+        let entity = parse_entity(&format!("{}:{}", result.entity_type, result.entity_id));
+        let listed = |target: &Target| found.iter().any(|item| item.target == *target);
+        if let Some(entity) = entity.filter(|entity| !listed(&Target::Object(entity.clone()))) {
+            found.push(object(&entity, &result.title, Some("语义相关")));
         }
     }
-    items
+    found
+}
+
+pub fn commands_found(query: &str) -> Vec<Found> {
+    let query = query.trim().to_lowercase();
+    commands()
+        .into_iter()
+        .filter(|(_, label, ..)| label.to_lowercase().contains(&query))
+        .map(|(id, label, hint, _)| Found {
+            target: Target::Command(id),
+            label,
+            hint,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -155,27 +185,27 @@ mod tests {
             snippet: String::new(),
             score: 1.0,
         };
-        let ids: Vec<String> = items("城墙", &[], &objects, &[hit("b"), hit("c")])
-            .iter()
-            .map(|item| item.action.as_str().to_string())
-            .collect();
-        assert_eq!(ids, ["open:entry:b", "open:entry:a", "open:entry:c"]);
-        assert!(matches!(message(&ids[0]), Some(Msg::Open(_))));
+        let found = objects_found("城墙", &[], &objects, &[hit("b"), hit("c")]);
+        let entry = |id: &str| Target::Object(Kind::Entry.entity(id));
+        let targets: Vec<_> = found.iter().map(|item| item.target.clone()).collect();
+        assert_eq!(targets, [entry("b"), entry("a"), entry("c")]);
+        assert_eq!(found[2].hint, Some("语义相关"));
     }
 
     #[test]
     fn recent_objects_come_first_before_typing() {
         let objects = [row("a", "矿脉", ""), row("b", "北方城墙", "")];
         let recent = [Kind::Entry.entity("b"), Kind::Entry.entity("已删除")];
-        let items = items("", &recent, &objects, &[]);
-        assert_eq!(items[0].action.as_str(), "open:entry:b");
-        assert!(!items[1].action.as_str().starts_with(OBJECT_PREFIX));
+        let found = objects_found("", &recent, &objects, &[]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].label, "北方城墙");
     }
 
     #[test]
     fn every_command_resolves_to_a_message() {
         for (id, ..) in commands() {
-            assert!(message(&id).is_some(), "{id}");
+            let target = Target::Command(id);
+            assert!(message(&target).is_some(), "{target:?}");
         }
     }
 }

@@ -3,12 +3,13 @@
 mod support;
 
 use ameya_core::{domain::entry_rich_text::entry_rich_text_to_plain_text, studio::ThemePreference};
+use ameya_nana::{palette::objects_found, ui::objects};
 use nana_ui::{
     platform::{WindowEvent, WindowId},
     runtime::view::StorePath,
 };
 use nana_ui_devtools::headless::HeadlessFileDialog;
-use support::Bench;
+use support::{open_studio, Bench};
 
 #[test]
 fn leaving_a_passage_saves_it_and_keeps_untouched_fields() {
@@ -908,4 +909,225 @@ fn recognition_says_what_will_be_sent_and_failures_can_be_retried() {
     // 固定回答不是要求的格式，内容保持原样。
     bench.wait("识别结束", |bench| bench.sees("识别设定失败"));
     bench.assert_sees("待确认 4 条");
+}
+
+fn preview_reads(bench: &Bench, text: &str) -> bool {
+    bench.nodes().iter().any(|node| {
+        node.role == "text"
+            && node
+                .label
+                .as_deref()
+                .is_some_and(|label| label.contains(text))
+    })
+}
+
+#[test]
+fn search_reads_an_object_without_leaving_the_page() {
+    let mut bench = Bench::sample();
+    bench.open("角色", "罗恩");
+    bench.press("k", true);
+    bench.type_text("城墙");
+    let found = |bench: &Bench| bench.ui().finder.selected.get_untracked();
+    let wall = summary(&bench, "北方城墙");
+    assert!(preview_reads(&bench, &wall));
+    bench.press("ArrowDown", false);
+    assert_eq!(found(&bench), 1);
+    assert!(!preview_reads(&bench, &wall));
+    bench.press("ArrowUp", false);
+    assert!(preview_reads(&bench, &wall));
+    bench.press("Escape", false);
+    assert!(!bench.dialog_open());
+    assert_eq!(bench.ui().editing_title(), "罗恩");
+}
+
+#[test]
+fn a_clicked_result_is_read_first_and_opened_on_the_second_click() {
+    let mut bench = Bench::sample();
+    bench.press("k", true);
+    bench.type_text("城墙");
+    let second = palette_rows(&bench).remove(1);
+    bench.click_result(&second);
+    assert!(bench.dialog_open());
+    assert_eq!(bench.ui().finder.selected.get_untracked(), 1);
+    // 点过之后还能接着用方向键。
+    bench.press("ArrowUp", false);
+    assert_eq!(bench.ui().finder.selected.get_untracked(), 0);
+    bench.press("ArrowDown", false);
+    bench.click_result(&second);
+    assert!(!bench.dialog_open());
+    assert_eq!(bench.ui().editing_title(), second);
+}
+
+#[test]
+fn the_selected_result_stays_in_view() {
+    let mut bench = Bench::sample();
+    bench.press("k", true);
+    bench.press("ArrowUp", false);
+    let last = bench.ui().finder.selected.get_untracked();
+    assert!(last > 15, "列表比对话框长");
+    bench.revealed();
+    let nodes = bench.nodes();
+    let dialog = nodes.iter().find(|node| node.role == "dialog").unwrap();
+    let row = nodes.iter().rfind(|node| node.role == "list-item").unwrap();
+    assert!(
+        row.bounds.y + row.bounds.height <= dialog.bounds.y + dialog.bounds.height,
+        "{:?} {:?}",
+        row.bounds,
+        dialog.bounds
+    );
+}
+
+fn palette_rows(bench: &Bench) -> Vec<String> {
+    let query = bench.ui().finder.query.get_untracked();
+    objects_found(&query, &[], &objects(&bench.library()), &[])
+        .into_iter()
+        .map(|found| found.label)
+        .collect()
+}
+
+#[test]
+fn a_note_becomes_an_object_without_leaving_the_page() {
+    let mut bench = Bench::sample();
+    bench.open("地点", "北方城墙");
+    bench.press("n", true);
+    bench.type_text("灯塔");
+    bench.press("Enter", false);
+    bench.type_text("由@罗恩");
+    bench.mention_menu();
+    bench.press("Enter", false);
+    bench.type_text("看守，听命于@塞拉");
+    bench.mention_menu();
+    // `Esc` 先收起菜单，纸还在。
+    bench.press("Escape", false);
+    assert!(bench.dialog_open());
+    bench.press("Enter", true);
+    assert!(!bench.dialog_open());
+    assert_eq!(bench.ui().editing_title(), "北方城墙");
+    let stored = bench.stored();
+    let entry = stored.entries.iter().find(|item| item.title == "灯塔");
+    let entry = entry.expect("记下了灯塔");
+    assert_eq!(entry.entry_type, "地点");
+    let ron = stored
+        .characters
+        .iter()
+        .find(|item| item.name == "罗恩")
+        .unwrap();
+    assert!(stored
+        .references
+        .iter()
+        .any(|item| item.source.entity_id == entry.id && item.target.entity_id == ron.id));
+
+    bench.click_last("撤销");
+    assert!(!titled(&bench, "灯塔"));
+    assert_eq!(bench.ui().editing_title(), "北方城墙");
+}
+
+#[test]
+fn a_note_about_a_known_alias_is_added_to_that_object() {
+    let mut bench = Bench::sample();
+    bench.open("角色", "艾琳");
+    bench.press("n", true);
+    bench.type_text("守夜人队长");
+    bench.assert_sees("已有「艾琳」");
+    // 没有内容时没有可追加的。
+    bench.press("Enter", true);
+    assert!(bench.dialog_open());
+    bench.press("Enter", false);
+    bench.type_text("怕黑。");
+    bench.click("追加到简介");
+    let erin = |bench: &Bench| {
+        let characters = bench.stored().characters;
+        let erin = characters.into_iter().find(|item| item.name == "艾琳");
+        erin.unwrap().summary
+    };
+    assert!(erin(&bench).contains("怕黑。"));
+    bench.assert_sees("怕黑。");
+    bench.click_last("撤销");
+    assert!(!erin(&bench).contains("怕黑。"));
+}
+
+#[test]
+fn a_half_written_note_is_kept_until_it_is_finished_or_the_project_changes() {
+    let mut bench = Bench::sample();
+    bench.press("n", true);
+    bench.type_text("灯塔");
+    bench.press("Escape", false);
+    assert!(!bench.dialog_open());
+    bench.press("n", true);
+    assert_eq!(bench.ui().note.get_untracked().title, "灯塔");
+    bench.press("Escape", false);
+    let project = bench.ui().project_id.get_untracked().unwrap();
+    bench.click("北境纪事");
+    bench.click("归档当前项目");
+    let library = open_studio(bench.dir.path())
+        .unwrap()
+        .snapshot(&project)
+        .unwrap();
+    assert!(objects(&library).iter().any(|row| row.title == "灯塔"));
+    assert!(bench.ui().note.get_untracked().is_blank());
+}
+
+#[test]
+fn the_mini_window_searches_and_takes_notes_beside_the_main_one() {
+    let mut bench = Bench::sample();
+    let main = bench.window;
+    bench.open_mini();
+    assert_ne!(bench.window, main);
+    bench.type_text("塞拉");
+    let sera = summary(&bench, "塞拉");
+    assert!(preview_reads(&bench, &sera));
+    bench.press("Enter", false);
+    assert_eq!(bench.ui().editing_title(), "塞拉");
+
+    bench.press("n", true);
+    bench.type_text("灯塔");
+    bench.press("Enter", false);
+    bench.type_text("北@罗恩");
+    bench.mention_menu();
+    bench.press("Enter", false);
+    bench.press("Enter", true);
+    bench.assert_sees("已记下「灯塔」");
+    assert!(titled(&bench, "灯塔"));
+    // 接着记下一条，不用再点。
+    bench.type_text("渡口");
+    assert_eq!(bench.ui().note.get_untracked().title, "渡口");
+    bench.click_last("撤销");
+    assert!(!titled(&bench, "灯塔"));
+
+    bench.close();
+    assert!(bench.mini().is_none());
+    assert_eq!(bench.ui().note.get_untracked().title, "渡口");
+    bench.window = main;
+    bench.click("时间线");
+    bench.open_mini();
+}
+
+#[test]
+fn quitting_keeps_a_half_written_note_and_closes_the_mini_window() {
+    let mut bench = Bench::sample();
+    let main = bench.window;
+    bench.open_mini();
+    bench.press("n", true);
+    bench.type_text("灯塔");
+    bench.window = main;
+    bench.close();
+    assert!(bench.mini().is_none());
+    assert!(bench.ui().note.get_untracked().is_blank());
+    let stored = bench.stored();
+    assert!(
+        stored.entries.iter().any(|item| item.title == "灯塔")
+            || stored.characters.iter().any(|item| item.name == "灯塔")
+    );
+}
+
+fn titled(bench: &Bench, title: &str) -> bool {
+    objects(&bench.stored())
+        .iter()
+        .any(|row| row.title == title)
+}
+
+fn summary(bench: &Bench, title: &str) -> String {
+    let rows = objects(&bench.stored());
+    let row = rows.into_iter().find(|row| row.title == title);
+    row.unwrap().summary
 }

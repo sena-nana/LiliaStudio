@@ -119,7 +119,11 @@ fn lenses(ui: Ui) -> impl IntoView {
             widget(SidebarRow::new("搜索与命令").keep_tools(true))
                 .leading(widget(SidebarRowIcon::new(tabler::SEARCH)))
                 .tools(muted("Ctrl K"))
-                .on_cx(send::<_, Activate>(Msg::TogglePalette)),
+                .on_cx(send::<_, Activate>(Msg::ToggleSearch)),
+            widget(SidebarRow::new("记一笔").keep_tools(true))
+                .leading(widget(SidebarRowIcon::new(tabler::PENCIL)))
+                .tools(muted("Ctrl N"))
+                .on_cx(send::<_, Activate>(Msg::ToggleNote)),
             Area::LENSES
                 .map(|area| {
                     area_row(ui, area, move || match area {
@@ -158,7 +162,7 @@ fn area_row(
         .on_cx(send::<_, Activate>(Msg::Go(area)))
 }
 
-fn active(active: bool) -> SidebarRowState {
+pub fn active(active: bool) -> SidebarRowState {
     if active {
         SidebarRowState::Active
     } else {

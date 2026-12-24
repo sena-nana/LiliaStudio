@@ -25,15 +25,13 @@ use ameya_nana::{
 use nana_ui::runtime::LayoutBox;
 use nana_ui::{
     host_desktop::RuntimeApplication,
-    platform::{InputModifiers, KeyState, PointerPhase, WindowDescriptor, WindowId},
+    platform::{InputModifiers, KeyState, PointerPhase, WindowDescriptor, WindowEvent, WindowId},
 };
 use nana_ui_devtools::{
     agent::{AccessibilityDumpNode, Target},
     headless::{headless_geometry, HeadlessHost, HeadlessOptions},
     offscreen,
 };
-
-const WINDOW: WindowId = WindowId::PRIMARY;
 
 thread_local! {
     static DIR: RefCell<PathBuf> = const { RefCell::new(PathBuf::new()) };
@@ -80,6 +78,8 @@ impl StudioSource for TestSource {
 pub struct Bench {
     host: HeadlessHost<RuntimeApplication<AmeyaApp<TestSource>>>,
     pub dir: tempfile::TempDir,
+    /// 后面的操作和检查针对哪扇窗口。
+    pub window: WindowId,
 }
 
 impl Bench {
@@ -134,7 +134,11 @@ impl Bench {
             HeadlessOptions::default(),
         )
         .unwrap();
-        let mut bench = Self { host, dir };
+        let mut bench = Self {
+            host,
+            dir,
+            window: WindowId::PRIMARY,
+        };
         bench.settle();
         bench
     }
@@ -160,7 +164,7 @@ impl Bench {
     }
 
     pub fn nodes(&self) -> Vec<AccessibilityDumpNode> {
-        self.host.accessibility(WINDOW)
+        self.host.accessibility(self.window)
     }
 
     pub fn sees(&self, text: &str) -> bool {
@@ -192,7 +196,7 @@ impl Bench {
     #[track_caller]
     pub fn click(&mut self, label: &str) {
         let point = self.center_of(label);
-        self.host.click(WINDOW, point).unwrap();
+        self.host.click(self.window, point).unwrap();
         self.settle();
     }
 
@@ -214,7 +218,23 @@ impl Bench {
             })
             .max_by(|left, right| left.1.total_cmp(&right.1))
             .expect("界面上有这个按钮");
-        self.host.click(WINDOW, point).unwrap();
+        self.host.click(self.window, point).unwrap();
+        self.settle();
+    }
+
+    /// 点击搜索结果。底下的清单里可能有同名的一行，对话框排在后面。
+    #[track_caller]
+    pub fn click_result(&mut self, label: &str) {
+        let nodes = self.nodes();
+        let row = nodes
+            .iter()
+            .rfind(|node| node.role == "list-item" && node.label.as_deref() == Some(label))
+            .expect("搜索结果里有这一行");
+        let point = (
+            row.bounds.x + row.bounds.width / 2.0,
+            row.bounds.y + row.bounds.height / 2.0,
+        );
+        self.host.click(self.window, point).unwrap();
         self.settle();
     }
 
@@ -232,7 +252,7 @@ impl Bench {
             (PointerPhase::Up, 0, 0),
         ] {
             self.host
-                .mouse(WINDOW, phase, point, button, held, ctrl)
+                .mouse(self.window, phase, point, button, held, ctrl)
                 .unwrap();
         }
         self.settle();
@@ -296,7 +316,7 @@ impl Bench {
             node: Some(node.id),
             ..Target::default()
         };
-        self.host.set_value(WINDOW, &target, value).unwrap();
+        self.host.set_value(self.window, &target, value).unwrap();
         self.settle();
     }
 
@@ -309,7 +329,7 @@ impl Bench {
             .unwrap_or_else(|| panic!("没有名为「{label}」的输入框"))
             .bounds;
         self.host
-            .click(WINDOW, (bounds.x + 40.0, bounds.y + 20.0))
+            .click(self.window, (bounds.x + 40.0, bounds.y + 20.0))
             .unwrap();
         self.settle();
     }
@@ -335,7 +355,7 @@ impl Bench {
 
     /// 点页面空白处，让焦点离开输入框。
     pub fn leave(&mut self) {
-        self.host.click(WINDOW, (262.0, 780.0)).unwrap();
+        self.host.click(self.window, (262.0, 780.0)).unwrap();
         self.settle();
     }
 
@@ -352,14 +372,14 @@ impl Bench {
         };
         for state in [KeyState::Pressed, KeyState::Released] {
             self.host
-                .key(WINDOW, (key, key), state, false, modifiers, None)
+                .key(self.window, (key, key), state, false, modifiers, None)
                 .unwrap();
         }
         self.settle();
     }
 
     pub fn type_text(&mut self, text: &str) {
-        self.host.type_text(WINDOW, text).unwrap();
+        self.host.type_text(self.window, text).unwrap();
         self.settle();
     }
 
@@ -375,9 +395,10 @@ impl Bench {
 
     /// 光标在窗口里的位置。
     pub fn caret(&mut self) -> LayoutBox {
+        let window = self.window;
         self.host
             .runtime()
-            .with_document_mut(WINDOW, |document| {
+            .with_document_mut(window, |document| {
                 let id = document.document();
                 document.context_mut().focused_text_cursor_area(id)
             })
@@ -397,14 +418,43 @@ impl Bench {
     /// 等刚展开的表单滚进视野。
     pub fn revealed(&mut self) {
         self.wait("表单滚进视野", |bench| {
-            bench.ui().unseen.get_untracked().is_none()
+            bench.ui().unseen.get_untracked().is_empty()
         });
         self.settle();
     }
 
+    /// 从搜索里打开小窗，并切换到它。
+    pub fn open_mini(&mut self) {
+        self.press("k", true);
+        self.type_text("打开小窗");
+        self.press("Enter", false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        self.window = loop {
+            if let Some(window) = self.mini() {
+                break window;
+            }
+            assert!(Instant::now() < deadline, "小窗没有打开");
+            std::thread::sleep(Duration::from_millis(20));
+            self.settle();
+        };
+        self.settle();
+    }
+
+    pub fn close(&mut self) {
+        let id = self.window;
+        self.host
+            .runtime()
+            .window_event(WindowEvent::CloseRequested { id });
+        self.settle();
+    }
+
+    pub fn mini(&mut self) -> Option<WindowId> {
+        self.host.runtime().window_by_tag("mini")
+    }
+
     pub fn screenshot(&mut self, path: &Path) {
         self.host
-            .screenshot_png(WINDOW, [0.0, 0.0, 0.0, 1.0], path)
+            .screenshot_png(self.window, [0.0, 0.0, 0.0, 1.0], path)
             .unwrap();
     }
 

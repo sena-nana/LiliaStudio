@@ -17,12 +17,39 @@ use nana_ui::runtime::view::Store;
 
 use crate::{
     rich_convert::{rich_to_stored, tiptap_to_rich},
-    ui::Kind,
+    ui::{Kind, Shelf},
 };
 
 pub const DEFAULT_ENTRY_TYPE: &str = "设定";
 pub const ENTRY_STATUSES: [(&str, &str); 2] = [(DEFAULT_ENTRY_STATUS, "草稿"), ("ready", "定稿")];
 pub const DEFAULT_ENTRY_STATUS: &str = "draft";
+
+/// 正在记的一笔。
+#[derive(Debug, Clone, PartialEq, Store)]
+pub struct NoteForm {
+    pub title: String,
+    pub body: RichText,
+    pub shelf: Shelf,
+}
+
+impl NoteForm {
+    pub fn blank(shelf: Shelf) -> Self {
+        Self {
+            title: String::new(),
+            body: RichText::default(),
+            shelf,
+        }
+    }
+
+    /// 新建只要名称，补充到已有对象时要有内容。
+    pub fn can_join(&self, existing: bool) -> bool {
+        !self.title.trim().is_empty() && !(existing && self.body.text().trim().is_empty())
+    }
+
+    pub fn is_blank(&self) -> bool {
+        self.title.trim().is_empty() && self.body.text().trim().is_empty()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Store)]
 pub struct Forms {

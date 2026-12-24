@@ -1,6 +1,6 @@
 //! 对象的档案：平时连续阅读，点哪里改哪里，离开即保存。
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use ameya_core::domain::{
     axiom::{is_rumor, RUMOR},
@@ -10,10 +10,11 @@ use ameya_core::domain::{
 use nana_ui::{
     code_editor::{RichTextEditor, RichTextEditorEvent},
     css,
+    platform::KeyInput,
     runtime::{
         view::{
             column, computed, dynamic, each, group_block, node_ref, number_input, on_mount, row,
-            select, settings_row, text_input, when, widget, AnyView, El, IntoView,
+            select, settings_row, text_input, when, widget, AnyView, El, IntoView, NodeRef,
             NumberInputElExt, SettingsRowElExt, StorePath, Writable,
         },
         Activate, Entity, FocusWithinChanged, Icons, LengthSpec, ListItem, NodeStyle,
@@ -30,7 +31,7 @@ use super::{
 use crate::{
     forms::{
         AxiomFormStoreFields, CharacterFormStoreFields, EntryFormStoreFields, EventFormStoreFields,
-        FormsStoreFields, ParticipantForm, ENTRY_STATUSES,
+        Forms, FormsStoreFields, ParticipantForm, ENTRY_STATUSES,
     },
     ui::{parse_entity, send, title_of, EditorKey, Kind, Ui, Writing, TITLE},
 };
@@ -81,7 +82,13 @@ pub fn writing(ui: Ui, field: &'static str, content: impl IntoView) -> El<Stack,
 // ---- 名称和现状 ----
 
 fn heading(ui: Ui, kind: Kind) -> impl IntoView {
-    let state = computed(move || state(ui, kind));
+    let state = computed(move || {
+        let current = ui.current();
+        ui.forms.with(|forms| {
+            ui.disputes
+                .with(|disputes| state(forms, kind, disputed(disputes, current.as_ref())))
+        })
+    });
     column()
         .css(css! { width: 100%; padding: 0 theme(space-xxxl); gap: theme(space-md); align-items: flex-start; })
         .children((
@@ -129,18 +136,37 @@ fn title_style() -> NodeStyle {
 fn title_input(ui: Ui, value: impl StorePath<Value = String>) -> AnyView {
     let node = node_ref();
     on_mount(move |cx| {
-        let Some(id) = node.get_untracked() else {
-            return;
-        };
-        let entity = Entity::<RichTextEditor>::from_stable_id(id);
-        let _ = cx.on_key(entity, move |key| {
-            let finish = key.is_pressed() && key.logical.0.as_ref() == "Enter";
+        if let Some(id) = node.get_untracked() {
+            mentions::register(ui, TITLE, id, cx);
+        }
+    });
+    let editor = title_editor(
+        node,
+        value,
+        move || untitled(&ui.shelf.get()),
+        move |key| {
+            let finish = key.logical.0.as_ref() == "Enter";
             if finish {
                 ui.editor_key.set(Some(EditorKey::Finish));
             }
             finish
-        });
-        mentions::register(ui, TITLE, id, cx);
+        },
+    );
+    writing(ui, TITLE, editor).into_any()
+}
+
+/// 大字号的名称。`keys` 先看到每次按下的键，返回真就不再输入。
+pub fn title_editor(
+    node: NodeRef,
+    value: impl StorePath<Value = String>,
+    hint: impl Fn() -> String + Send + 'static,
+    keys: impl Fn(&KeyInput) -> bool + Send + 'static,
+) -> impl IntoView {
+    on_mount(move |cx| {
+        if let Some(id) = node.get_untracked() {
+            let entity = Entity::<RichTextEditor>::from_stable_id(id);
+            let _ = cx.on_key(entity, move |key| key.is_pressed() && keys(key));
+        }
     });
     // `TextArea` 只有控件字号，大字号的名称用富文本编辑器，只取文字。
     let editor = widget(
@@ -152,7 +178,7 @@ fn title_input(ui: Ui, value: impl StorePath<Value = String>) -> AnyView {
     .bind(move |view| {
         let title = value.get();
         if view.value.text() != title {
-            view.value = title.into();
+            mentions::replace_text(view, title.into());
         }
     })
     .on(move |event: &RichTextEditorEvent| {
@@ -166,16 +192,11 @@ fn title_input(ui: Ui, value: impl StorePath<Value = String>) -> AnyView {
         style
     }))
     .css(css! { position: absolute; left: 0; top: 0; pointer-events: none; })
-    .value(move || untitled(&ui.shelf.get()))
+    .value(hint)
     .visible(move || value.with(String::is_empty));
-    writing(
-        ui,
-        TITLE,
-        column()
-            .css(css! { width: 100%; position: relative; })
-            .children((placeholder, editor)),
-    )
-    .into_any()
+    column()
+        .css(css! { width: 100%; position: relative; })
+        .children((placeholder, editor))
 }
 
 /// 规则的名称就是主张本身，在属性里分三处填写。
@@ -189,8 +210,16 @@ fn rule_title(ui: Ui) -> impl IntoView {
     })
 }
 
+/// 与这条传闻说法不同的确定规则。
+pub fn disputed<'a>(
+    disputes: &'a HashMap<String, String>,
+    entity: Option<&EntityRef>,
+) -> Option<&'a str> {
+    disputes.get(&entity?.entity_id).map(String::as_str)
+}
+
 /// 用一句话写出现状，没有可说的就不显示。
-fn state(ui: Ui, kind: Kind) -> String {
+pub fn state(forms: &Forms, kind: Kind, disputed: Option<&str>) -> String {
     let joined = |parts: &[String]| {
         parts
             .iter()
@@ -199,7 +228,7 @@ fn state(ui: Ui, kind: Kind) -> String {
             .collect::<Vec<_>>()
             .join("，")
     };
-    let sentence = ui.forms.with(|forms| match kind {
+    let sentence = match kind {
         Kind::Entry => match forms.entry.status.as_str() {
             "ready" => String::new(),
             "draft" => "还是草稿".into(),
@@ -220,10 +249,6 @@ fn state(ui: Ui, kind: Kind) -> String {
                 forms.axiom.scope_location.clone(),
             ]);
             let doubt = if is_rumor(forms.axiom.certainty) {
-                let disputed = ui.current().and_then(|rule| {
-                    ui.disputes
-                        .with(|disputes| disputes.get(&rule.entity_id).cloned())
-                });
                 match disputed {
                     Some(rule) => format!("只是传闻，与确定的“{rule}”说法不同"),
                     None => "只是传闻".into(),
@@ -233,7 +258,7 @@ fn state(ui: Ui, kind: Kind) -> String {
             };
             joined(&[prefixed("只适用于", &scope), doubt])
         }
-    });
+    };
     if sentence.is_empty() {
         sentence
     } else {

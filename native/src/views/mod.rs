@@ -9,10 +9,13 @@ mod history;
 mod library;
 mod links;
 pub mod mentions;
+pub mod mini;
+pub mod note;
 mod object;
 mod panel;
 mod proposals;
 mod relations;
+mod search;
 mod settings;
 mod sidebar;
 mod timeline;
@@ -28,15 +31,15 @@ use nana_ui::{
         rich::{RichSpanStyle, RichText},
         view::{
             action_menu_item, breadcrumb, button, capsule_bar, column, computed, dynamic, each,
-            empty_state, entity_ref, group_block, heading_row, heading_tools, row, select,
-            settings_row, text_input, widget, AnyView, CapsuleItem, Computed, DesktopShellElExt,
-            El, EntityRef, IntoProp, IntoView, SettingsRowElExt, Signal, Writable,
+            empty_state, entity_ref, group_block, heading_row, heading_tools, on_mount, row,
+            select, settings_row, text_input, widget, AnyView, CapsuleItem, Computed,
+            DesktopShellElExt, El, EntityRef, IntoProp, IntoView, NodeRef, SettingsRowElExt,
+            Signal, Writable,
         },
-        ActionMenu, Activate, Button, Card, CommandPalette, CommandPaletteEvent,
-        CommandPaletteItem, DesktopShell, FormField, Icon, IconButton, Icons, LengthSpec, ListItem,
-        NodeStyle, OverlayHost, RowToolsRest, ScrollAxes, ScrollView, SearchDropdown,
-        SearchDropdownOption, Select, SelectOption, SemanticColorRole, SettingsRow, Stack, Text,
-        TextArea, WorkspaceModel,
+        ActionMenu, Activate, Button, Card, DesktopShell, Dialog, FormField, Icon, IconButton,
+        Icons, LengthSpec, ListItem, ModalInitialFocus, NodeStyle, RowToolsRest, ScrollAxes,
+        ScrollView, SearchDropdown, SearchDropdownOption, Select, SelectOption, SemanticColorRole,
+        SettingsRow, Stack, Text, TextArea, WorkspaceModel,
     },
     theme::{ElevationRole, RadiusTier, SpacingStep, TextWeight, TypeRole},
     widgets::{Breadcrumb, BreadcrumbEvent},
@@ -57,7 +60,6 @@ const SIDEBAR: [f32; 3] = [240.0, 200.0, 360.0];
 #[derive(Clone, Copy)]
 pub struct Refs {
     pub shell: EntityRef<DesktopShell>,
-    pub overlay: EntityRef<OverlayHost>,
     pub breadcrumb: EntityRef<Breadcrumb>,
     pub status: EntityRef<Stack>,
 }
@@ -66,7 +68,6 @@ impl Refs {
     pub fn new() -> Self {
         Self {
             shell: entity_ref(),
-            overlay: entity_ref(),
             breadcrumb: entity_ref(),
             status: entity_ref(),
         }
@@ -118,7 +119,7 @@ pub fn shell(ui: Ui, refs: Refs) -> impl IntoView {
     // 提示层在对话框之上，对话框打开时仍能看到保存失败等提示。
     widget(Stack::fill_column(0.0)).children((
         shell,
-        dialogs::layer(ui, refs.overlay),
+        dialogs::layer(ui),
         column().entity_ref(refs.status).css(css! {
             position: fixed; left: 0; top: 0; width: 100%; height: 100%;
         }),
@@ -174,16 +175,21 @@ fn welcome() -> AnyView {
     )
 }
 
-pub fn command_palette(items: Vec<CommandPaletteItem>) -> impl IntoView {
-    widget(
-        CommandPalette::new("搜索与命令", items)
-            .filtered_items(true)
-            .placeholder("搜索对象或命令")
-            .empty_label("没有匹配的对象或命令"),
-    )
-    .on_cx(|_, event: &CommandPaletteEvent, cx| {
-        cx.dispatch_program_all(Msg::Palette(event.clone()));
-    })
+/// 打开对话框时先把焦点放到这里。
+fn focus_first(dialog: &mut Dialog, node: NodeRef) {
+    if let Some(id) = node.get() {
+        *dialog = dialog.clone().initial_focus(ModalInitialFocus::Target(id));
+    }
+}
+
+fn focus_on_mount(node: NodeRef) {
+    on_mount(move |cx| {
+        if let Some(id) = node.get_untracked() {
+            if let Some(document) = cx.world().document_of(id) {
+                let _ = cx.focus_node(document, id);
+            }
+        }
+    });
 }
 
 /// 还没写名称时的占位。
@@ -486,7 +492,7 @@ fn dock(content: impl IntoView) -> impl IntoView {
 
 /// 就地展开的小表单，与它所属的列表同宽。
 fn form_block(ui: Ui, content: impl IntoView) -> impl IntoView {
-    ui.unseen.set(Some(ui.open_form));
+    ui.reveal(ui.object_page, ui.open_form);
     widget(
         Stack::column(0.0)
             .width(LengthSpec::Fill)

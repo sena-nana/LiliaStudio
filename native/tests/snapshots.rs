@@ -216,3 +216,47 @@ fn imports_light() {
 fn imports_dark() {
     imports(ThemePreference::Dark, "dark");
 }
+
+fn lookups(theme: ThemePreference, tag: &str) {
+    let mut bench = Bench::with_ai(theme);
+    bench.click("角色");
+    bench.press("k", true);
+    bench.press("ArrowUp", false);
+    bench.revealed();
+    shot(&mut bench, tag, "search-last");
+    bench.type_text("商会");
+    shot(&mut bench, tag, "search");
+    bench.press("Escape", false);
+    bench.press("n", true);
+    shot(&mut bench, tag, "note-blank");
+    bench.type_text("守夜人队长");
+    bench.press("Enter", false);
+    bench.type_text("从小怕黑，只对@罗");
+    bench.mention_menu();
+    shot(&mut bench, tag, "note-mention");
+    bench.press("Enter", false);
+    bench.type_text("提起过。");
+    shot(&mut bench, tag, "note-known");
+    bench.press("Escape", false);
+    bench.open_mini();
+    bench.type_text("的");
+    bench.press("ArrowUp", false);
+    bench.revealed();
+    shot(&mut bench, tag, "mini-search");
+    bench.press("n", true);
+    shot(&mut bench, tag, "mini-note");
+    bench.click("追加到简介");
+    shot(&mut bench, tag, "mini-noted");
+}
+
+#[test]
+#[ignore = "生成供人工检查的截图"]
+fn lookups_light() {
+    lookups(ThemePreference::Light, "light");
+}
+
+#[test]
+#[ignore = "生成供人工检查的截图"]
+fn lookups_dark() {
+    lookups(ThemePreference::Dark, "dark");
+}

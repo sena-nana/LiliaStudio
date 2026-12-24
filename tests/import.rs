@@ -10,11 +10,14 @@ use ameya_core::{
         openai_compatible::ChatMessage,
         settings::{AiProviderKind, SecretStore},
     },
-    domain::{character::CharacterDraft, proposal::Proposal},
+    domain::{
+        character::CharacterDraft,
+        proposal::{Proposal, ProposalContent},
+    },
     services::{
         extraction::extraction_chars,
         jobs::JobInput,
-        proposals::{proposal_notes, ImportReport, ProposalNote},
+        proposals::{proposal_notes, ImportReport, KnownObjects, ProposalNote},
     },
     studio::{ImportSource, Studio},
 };
@@ -359,4 +362,50 @@ fn importing_without_a_project_creates_one_only_when_something_was_read() {
     let created = created.iter().find(|item| item.id == report.project_id);
     assert_eq!(created.unwrap().name, "南境设定");
     assert_eq!(studio.proposals(&report.project_id).unwrap().len(), 1);
+}
+
+#[test]
+fn a_note_is_added_to_a_known_object_or_becomes_a_new_one() {
+    let fixture = Fixture::offline();
+    let studio = &fixture.studio;
+    let note = |name: &str, body: &str, merge| {
+        let content = ProposalContent {
+            entity_type: "entry".into(),
+            entry_type: "地点".into(),
+            name: name.into(),
+            body: body.into(),
+            merge,
+            ..ProposalContent::default()
+        };
+        studio.write_note(&fixture.project, content)
+    };
+    let before = studio.snapshot(&fixture.project).unwrap();
+    assert_eq!(note(" ", "没有名称", None).unwrap_err(), "第一行写名称");
+
+    let created = note("灯塔", "夜里点灯。", None).unwrap();
+    let after = studio.snapshot(&fixture.project).unwrap();
+    let tower = after.entries.iter().find(|item| item.title == "灯塔");
+    assert_eq!(tower.unwrap().entry_type, "地点");
+    assert_eq!(created.created.len(), 1);
+
+    // 选的类型不影响补充：内容接到指定的角色后面。
+    let known = KnownObjects::new(&after);
+    let (erin, name) = known.named("守夜人队长").expect("按别名找到");
+    assert_eq!(name, "艾琳");
+    let summary = || {
+        let characters = studio.snapshot(&fixture.project).unwrap().characters;
+        let erin = characters.into_iter().find(|item| item.name == "艾琳");
+        erin.unwrap().summary
+    };
+    let merged = note("守夜人队长", "怕黑。", Some(erin.clone())).unwrap();
+    assert!(summary().contains("怕黑。"));
+    // 同一段话不会写两遍。
+    let again = note("守夜人队长", "怕黑。", Some(erin.clone())).unwrap();
+    assert!(again.created.is_empty() && again.merged.is_empty());
+
+    studio.undo_accept(&merged).unwrap();
+    studio.undo_accept(&created).unwrap();
+    let undone = studio.snapshot(&fixture.project).unwrap();
+    assert_eq!(undone.entries.len(), before.entries.len());
+    assert!(!summary().contains("怕黑。"));
 }

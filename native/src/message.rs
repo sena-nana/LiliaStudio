@@ -10,9 +10,12 @@ use ameya_core::{
     },
     studio::{ImportSource, ThemePreference},
 };
-use nana_ui::runtime::CommandPaletteEvent;
+use nana_ui::platform::WindowId;
 
-use crate::ui::{Area, Panel, SettingsPage, Shelf};
+use crate::{
+    palette::Target,
+    ui::{Area, Panel, SettingsPage, Shelf},
+};
 
 #[derive(Debug, Clone)]
 pub enum Msg {
@@ -138,12 +141,25 @@ pub enum Msg {
     ImportFrom(PathBuf),
     SetTheme(ThemePreference),
 
-    TogglePalette,
-    Palette(CommandPaletteEvent),
+    ToggleSearch,
+    /// 输入变了，补上按意思找到的结果。
+    Search(String),
+    FocusSearch,
+    Choose(Target),
     SemanticResults {
         query: String,
         results: Result<Vec<SearchResult>, String>,
     },
+
+    ToggleNote,
+    /// 写入正在记的内容，补充到已有对象或者新建。
+    Jot(Option<EntityRef>),
+    DropNote,
+    UndoNote(AcceptUndo),
+    OpenMini,
+    MiniOpened(Result<(), String>),
+    /// 提示里的操作，在提示所在的窗口里执行。
+    At(WindowId, Box<Msg>),
 
     CloseWindow,
 }
@@ -167,8 +183,24 @@ impl Msg {
                 | Self::ImportSettings(_)
                 | Self::AcceptProposals
                 | Self::UndoAccept(_)
+                | Self::Jot(_)
+                | Self::UndoNote(_)
                 | Self::Resolve(..)
                 | Self::RestoreVersion(_)
+                | Self::RestoreBackup(_)
+                | Self::CloseWindow
+        )
+    }
+
+    /// 会换掉当前项目的操作，执行前先把记到一半的内容存进原来的项目。
+    pub fn leaves_project(&self) -> bool {
+        matches!(
+            self,
+            Self::SelectProject(_)
+                | Self::CreateSample
+                | Self::ArchiveProject
+                | Self::UnarchiveProject(_)
+                | Self::ImportFrom(_)
                 | Self::RestoreBackup(_)
                 | Self::CloseWindow
         )

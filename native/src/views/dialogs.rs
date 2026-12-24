@@ -4,7 +4,7 @@ use ameya_core::studio::ImportSource;
 use nana_ui::{
     css,
     runtime::{
-        view::{button, column, text_input, widget, EntityRef, IntoView, StorePath},
+        view::{button, column, text_input, widget, IntoView, StorePath},
         Activate, ConfirmDialog, ConfirmIntent, Dialog, DialogToggled, LengthSpec, OverlayHost,
         PositionSpec, TextSubmitted,
     },
@@ -17,7 +17,7 @@ use crate::{
     ui::{send, Ui},
 };
 
-pub fn layer(ui: Ui, host: EntityRef<OverlayHost>) -> impl IntoView {
+pub fn layer(ui: Ui) -> impl IntoView {
     let mut overlay = OverlayHost::new();
     let layout = Arc::make_mut(&mut overlay.style.layout);
     layout.position = PositionSpec::Fixed;
@@ -25,9 +25,13 @@ pub fn layer(ui: Ui, host: EntityRef<OverlayHost>) -> impl IntoView {
     layout.offset_top = Some(LengthSpec::Px(0.0));
     layout.width = Some(LengthSpec::Percent(100.0));
     layout.height = Some(LengthSpec::Percent(100.0));
-    widget(overlay)
-        .entity_ref(host)
-        .children((project(ui), import(ui), confirming(ui)))
+    widget(overlay).children((
+        super::search::dialog(ui),
+        super::note::dialog(ui),
+        project(ui),
+        import(ui),
+        confirming(ui),
+    ))
 }
 
 fn project(ui: Ui) -> impl IntoView {
