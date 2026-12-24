@@ -12,6 +12,7 @@ use ameya_core::{
         event::Event,
         object_ref::{FieldLink, MENTION_FIELD},
         project::Project,
+        proposal::Proposal,
         relation::EntityRef,
     },
     services::{
@@ -253,6 +254,12 @@ pub enum Docked {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AuditTab {
+    Problems,
+    Proposals,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AssistantTab {
     Chat,
     Simulation,
@@ -361,6 +368,12 @@ pub struct Ui {
     pub kept_open: Signal<bool>,
     /// 与确定的规则说法不同的传闻，以及那条规则的说法。
     pub disputes: Signal<HashMap<String, String>>,
+    pub audit_tab: Signal<AuditTab>,
+    /// 等待确认的内容，按来源和原文顺序排列。
+    pub proposals: Signal<Vec<Proposal>>,
+    pub proposal_open: Signal<Option<String>>,
+    pub import_dialog: Signal<bool>,
+    pub import_text: Signal<String>,
 
     /// 最近打开的对象，从新到旧。
     pub recent: Signal<Vec<EntityRef>>,
@@ -471,6 +484,11 @@ impl Ui {
             hints_open: signal(false),
             kept_open: signal(false),
             disputes: signal(HashMap::new()),
+            audit_tab: signal(AuditTab::Problems),
+            proposals: signal(Vec::new()),
+            proposal_open: signal(None),
+            import_dialog: signal(false),
+            import_text: signal(String::new()),
             recent: signal(Vec::new()),
             filter: signal(String::new()),
             facet: signal(Some("".into())),
@@ -917,7 +935,7 @@ fn chosen(value: Signal<Option<Arc<str>>>) -> Arc<str> {
     value.get().unwrap_or_default()
 }
 
-fn first_sentence(text: &str) -> String {
+pub fn first_sentence(text: &str) -> String {
     let line = text
         .lines()
         .map(str::trim)
@@ -1017,6 +1035,7 @@ pub fn job_type(slug: &str) -> &'static str {
         "agentChat" => "提问",
         "simulation" => "推演",
         "embeddingIndex" => "向量索引",
+        "importExtract" => "识别设定",
         _ => "任务",
     }
 }

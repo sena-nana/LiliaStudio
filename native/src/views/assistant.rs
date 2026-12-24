@@ -317,7 +317,7 @@ fn outcome(job: AiJob) -> AnyView {
         )
         .children(references)
     });
-    let tools = (job.job_type != "embeddingIndex").then(|| {
+    let tools = matches!(job.job_type.as_str(), "agentChat" | "simulation").then(|| {
         row()
             .css(css! { gap: theme(space-xs); align-items: center; })
             .children((

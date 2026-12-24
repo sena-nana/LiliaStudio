@@ -11,6 +11,7 @@ mod links;
 pub mod mentions;
 mod object;
 mod panel;
+mod proposals;
 mod relations;
 mod settings;
 mod sidebar;
@@ -162,13 +163,13 @@ fn welcome() -> AnyView {
     centered(
         empty_state("从一个项目开始")
             .message(Some(Arc::from(
-                "项目保存在本机。可以新建空项目，或先用示例项目了解资料、图谱和检查如何配合。",
+                "项目保存在本机。旧设定会按标题拆成条目，由你确认后才加入。",
             )))
             .icon(Icons::Workspace)
             .action(row().css(css! { gap: theme(space-sm); }).children((
-                primary("新建项目", Msg::EditProject { create: true }),
+                primary("导入已有设定", Msg::OpenImport),
+                action("从空白开始", Msg::EditProject { create: true }),
                 action("打开示例项目", Msg::CreateSample),
-                action("导入归档", Msg::Import),
             ))),
     )
 }

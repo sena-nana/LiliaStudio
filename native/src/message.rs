@@ -1,13 +1,14 @@
-use std::path::PathBuf;
+use std::{borrow::Cow, path::PathBuf};
 
 use ameya_core::{
     ai::settings::AiProviderKind,
     domain::{object_ref::ObjectRef, relation::EntityRef},
     services::{
         batch::{BatchChange, BatchUndo},
+        proposals::AcceptUndo,
         search::SearchResult,
     },
-    studio::ThemePreference,
+    studio::{ImportSource, ThemePreference},
 };
 use nana_ui::runtime::CommandPaletteEvent;
 
@@ -50,6 +51,37 @@ pub enum Msg {
     CreateMention,
     /// 把这一段里已有对象的名称都改为引用。
     LinkNames(&'static str),
+
+    OpenImport,
+    CloseImport,
+    PickDocuments,
+    ImportSettings(ImportSource),
+    /// 勾选或取消勾选待确认的内容。
+    SelectProposals {
+        ids: Vec<String>,
+        selected: bool,
+    },
+    RenameProposal {
+        id: String,
+        name: String,
+    },
+    ClassifyProposal(String, Shelf),
+    /// 补充到已有对象，或者单独新建。
+    MergeProposal(String, Option<EntityRef>),
+    DismissProposals(Vec<String>),
+    RestoreProposals(Vec<String>),
+    AcceptProposals,
+    UndoAccept(AcceptUndo),
+    /// 说明要发送什么，确认后才识别。
+    AskExtract {
+        source: String,
+        proposals: Vec<String>,
+    },
+    Extract {
+        provider: AiProviderKind,
+        source: String,
+        proposals: Vec<String>,
+    },
 
     /// 把字段里已有的文字改为引用。
     LinkFields(Vec<ObjectRef>),
@@ -132,6 +164,9 @@ impl Msg {
                 | Self::SaveAnswer(_)
                 | Self::LinkFields(_)
                 | Self::UndoBatch(_)
+                | Self::ImportSettings(_)
+                | Self::AcceptProposals
+                | Self::UndoAccept(_)
                 | Self::Resolve(..)
                 | Self::RestoreVersion(_)
                 | Self::RestoreBackup(_)
@@ -163,8 +198,9 @@ impl Msg {
         };
         Some(Confirmation {
             title,
-            detail,
+            detail: detail.into(),
             action,
+            danger: true,
         })
     }
 
@@ -177,17 +213,19 @@ impl Msg {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Confirmation {
     pub title: &'static str,
-    pub detail: &'static str,
+    pub detail: Cow<'static, str>,
     pub action: &'static str,
+    pub danger: bool,
 }
 
 impl Confirmation {
     pub const DISCARD_TEMPLATE: Self = Self {
         title: "放弃模板修改",
-        detail: "模板的修改还没有保存，继续后会丢失。",
+        detail: Cow::Borrowed("模板的修改还没有保存，继续后会丢失。"),
         action: "放弃修改",
+        danger: true,
     };
 }

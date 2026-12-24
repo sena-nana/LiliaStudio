@@ -112,31 +112,17 @@ pub struct ObjectEdit {
     after: ObjectSnapshot,
 }
 
-/// 去掉一个对象里对 `target` 的全部引用：正文和字段保留文字，参与记录移除。
-pub fn drop_references(
+/// 修改一个对象，并记下前后的内容用来撤销；没有变化时返回空。
+pub fn edit_reversibly(
     connection: &Connection,
     entity: &EntityRef,
-    target: &EntityRef,
+    change: impl FnOnce(&mut ObjectSnapshot),
 ) -> rusqlite::Result<Option<ObjectEdit>> {
     let Some((_, before, _)) = capture(connection, entity)? else {
         return Ok(None);
     };
     let mut after = before.clone();
-    after.links.retain(|link| link.target != *target);
-    for document in after.content.documents() {
-        let rewritten = rewrite_mentions(document, |mentioned, label| {
-            (mentioned != target).then(|| (mentioned.clone(), label.into()))
-        });
-        if let Some(rewritten) = rewritten {
-            *document = rewritten;
-        }
-    }
-    if let ObjectContent::Event(_, participants) = &mut after.content {
-        participants.retain(|participant| {
-            participant.entity_type != target.entity_type
-                || participant.entity_id != target.entity_id
-        });
-    }
+    change(&mut after);
     if after == before {
         return Ok(None);
     }
@@ -153,6 +139,31 @@ pub fn drop_references(
             after,
         }),
     )
+}
+
+/// 去掉一个对象里对 `target` 的全部引用：正文和字段保留文字，参与记录移除。
+pub fn drop_references(
+    connection: &Connection,
+    entity: &EntityRef,
+    target: &EntityRef,
+) -> rusqlite::Result<Option<ObjectEdit>> {
+    edit_reversibly(connection, entity, |snapshot| {
+        snapshot.links.retain(|link| link.target != *target);
+        for document in snapshot.content.documents() {
+            let rewritten = rewrite_mentions(document, |mentioned, label| {
+                (mentioned != target).then(|| (mentioned.clone(), label.into()))
+            });
+            if let Some(rewritten) = rewritten {
+                *document = rewritten;
+            }
+        }
+        if let ObjectContent::Event(_, participants) = &mut snapshot.content {
+            participants.retain(|participant| {
+                participant.entity_type != target.entity_type
+                    || participant.entity_id != target.entity_id
+            });
+        }
+    })
 }
 
 /// 对象之后又有修改时不动它，以免覆盖新写的内容。

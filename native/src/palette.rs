@@ -29,6 +29,12 @@ fn commands() -> Vec<(String, String, Option<&'static str>, Msg)> {
             None,
             Msg::EditProject { create: false },
         ),
+        (
+            "settings.import".into(),
+            "导入设定".into(),
+            None,
+            Msg::OpenImport,
+        ),
     ];
     for (index, area) in Area::LENSES.into_iter().enumerate() {
         commands.push((

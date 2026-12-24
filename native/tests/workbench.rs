@@ -57,7 +57,7 @@ fn leaving_a_passage_saves_it_and_keeps_untouched_fields() {
 fn first_run_creates_a_project_and_an_object() {
     let mut bench = Bench::empty();
     bench.assert_sees("从一个项目开始");
-    bench.click("新建项目");
+    bench.click("从空白开始");
     bench.fill("名称", "雾港");
     bench.click("创建");
     assert_eq!(bench.ui().projects.get_untracked()[0].name, "雾港");
@@ -809,4 +809,103 @@ fn pasted_names_become_mentions_after_one_confirmation() {
         .filter(|item| item.source.entity_id == ron.id && item.field == "mention")
         .count();
     assert!(targets >= 2);
+}
+
+const OLD_NOTES: &str = "# 人物\n## 塞拉\n左手有烧伤。\n## 老塞拉\n账房的前任。\n## 维恩\n别名：渡鸦\n\n情报贩子，常在银港出没。\n# 北湾\n冬季封冻的渔港。";
+
+fn paste_notes(bench: &mut Bench) {
+    bench.press("k", true);
+    bench.type_text("导入设定");
+    bench.press("Enter", false);
+    bench.fill("旧设定", OLD_NOTES);
+    bench.click_last("导入");
+    bench.assert_sees("待确认 4 条");
+}
+
+#[test]
+fn old_settings_are_confirmed_before_they_join_the_library() {
+    let mut bench = Bench::sample();
+    let before = bench.stored();
+    paste_notes(&mut bench);
+    assert_eq!(bench.stored(), before);
+    bench.assert_sees("补充到已有的「塞拉」");
+    bench.assert_sees("可能和已有的「塞拉」重复");
+    bench.assert_sees("加入 3 项");
+
+    bench.click("加入「北湾」");
+    bench.assert_sees("加入 2 项");
+    bench.click("加入 2 项");
+    bench.assert_sees("已加入 1 项，补充 1 项");
+    let after = bench.stored();
+    assert_eq!(after.characters.len(), before.characters.len() + 1);
+    assert_eq!(after.entries, before.entries);
+
+    bench.click("撤销");
+    bench.assert_sees("待确认 4 条");
+    assert_eq!(bench.stored().characters.len(), before.characters.len());
+}
+
+#[test]
+fn a_pending_item_can_be_corrected_before_joining() {
+    let mut bench = Bench::sample();
+    paste_notes(&mut bench);
+    bench.click("北湾");
+    bench.assert_sees("冬季封冻的渔港。");
+    bench.click("类型");
+    bench.click_last("地点");
+    bench.focus("名称");
+    bench.fill("名称", "北湾渔港");
+    bench.press("Enter", false);
+    bench.assert_sees("加入「北湾渔港」");
+    bench.click("加入 3 项");
+    let stored = bench.stored();
+    let bay = stored
+        .entries
+        .iter()
+        .find(|entry| entry.title == "北湾渔港");
+    assert_eq!(bay.unwrap().entry_type, "地点");
+
+    // 全部处理完之前可以整组移除，也能撤销。
+    bench.click("移除这一组");
+    assert!(!bench.sees("待确认"));
+    bench.click_last("撤销");
+    bench.click("待确认");
+    bench.assert_sees("待确认 1 条");
+}
+
+#[test]
+fn without_a_project_importing_a_file_creates_one() {
+    let mut bench = Bench::empty();
+    let path = bench.dir.path().join("南境设定.md");
+    std::fs::write(&path, OLD_NOTES).unwrap();
+    bench.click("导入已有设定");
+    bench
+        .host()
+        .set_file_dialog(HeadlessFileDialog::Select(vec![path]));
+    bench.click("选择文件…");
+    bench.wait("读完文件", |bench| bench.sees("待确认 4 条"));
+    let projects = bench.ui().projects.get_untracked();
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].name, "南境设定");
+    bench.assert_sees("加入 4 项");
+}
+
+#[test]
+fn recognition_says_what_will_be_sent_and_failures_can_be_retried() {
+    let mut bench = Bench::sample();
+    paste_notes(&mut bench);
+    bench.click("用 AI 识别");
+    bench.assert_sees("还没有启用 AI 服务");
+
+    let mut bench = Bench::with_ai(ThemePreference::Light);
+    paste_notes(&mut bench);
+    bench.click("用 AI 识别");
+    bench.assert_sees("用 AI 识别类型和字段");
+    bench.click("取消");
+    assert!(bench.ui().jobs.with(|jobs| jobs.is_empty()));
+    bench.click("用 AI 识别");
+    bench.click("发送并识别");
+    // 固定回答不是要求的格式，内容保持原样。
+    bench.wait("识别结束", |bench| bench.sees("识别设定失败"));
+    bench.assert_sees("待确认 4 条");
 }

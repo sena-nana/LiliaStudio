@@ -1,16 +1,17 @@
 use std::sync::Arc;
 
+use ameya_core::studio::ImportSource;
 use nana_ui::{
     css,
     runtime::{
         view::{button, column, text_input, widget, EntityRef, IntoView, StorePath},
-        ConfirmDialog, ConfirmIntent, Dialog, DialogToggled, LengthSpec, OverlayHost, PositionSpec,
-        TextSubmitted,
+        Activate, ConfirmDialog, ConfirmIntent, Dialog, DialogToggled, LengthSpec, OverlayHost,
+        PositionSpec, TextSubmitted,
     },
     ButtonKind,
 };
 
-use super::{action, area_field, buttons, field, primary, Msg};
+use super::{action, area_field, buttons, field, long_input, muted, primary, Msg};
 use crate::{
     forms::ProjectFormStoreFields,
     ui::{send, Ui},
@@ -26,7 +27,7 @@ pub fn layer(ui: Ui, host: EntityRef<OverlayHost>) -> impl IntoView {
     layout.height = Some(LengthSpec::Percent(100.0));
     widget(overlay)
         .entity_ref(host)
-        .children((project(ui), confirming(ui)))
+        .children((project(ui), import(ui), confirming(ui)))
 }
 
 fn project(ui: Ui) -> impl IntoView {
@@ -70,12 +71,47 @@ fn project(ui: Ui) -> impl IntoView {
         )))
 }
 
+fn import(ui: Ui) -> impl IntoView {
+    widget(Dialog::new("导入设定"))
+        .open(ui.import_dialog)
+        .on_cx(|_, event: &DialogToggled, cx| {
+            if !event.open {
+                cx.dispatch_program_all(Msg::CloseImport);
+            }
+        })
+        .body(
+            column()
+                .css(css! { gap: theme(space-xl); width: 100%; })
+                .children((
+                    long_input(
+                        "旧设定",
+                        "粘贴旧设定，或者选择 Markdown、文本、Word 文件",
+                        8,
+                        ui.import_text,
+                    ),
+                    muted("按标题拆成条目，由你确认后才加入资料。"),
+                )),
+        )
+        .footer(
+            buttons().children((
+                action("选择文件…", Msg::PickDocuments),
+                button("导入")
+                    .kind(ButtonKind::Primary)
+                    .disabled(move || ui.import_text.with(|text| text.trim().is_empty()))
+                    .on_cx(move |_, _: &Activate, cx| {
+                        let text = ui.import_text.get_untracked();
+                        cx.dispatch_program_all(Msg::ImportSettings(ImportSource::Text(text)));
+                    }),
+            )),
+        )
+}
+
 fn confirming(ui: Ui) -> impl IntoView {
     widget(ConfirmDialog::new("", ""))
         .bind(move |dialog| {
             if let Some(confirmation) = ui.confirmation.get() {
                 dialog.title = confirmation.title.into();
-                dialog.message = confirmation.detail.into();
+                dialog.message = confirmation.detail.into_owned().into();
             }
         })
         .open(ui.confirming)
@@ -96,6 +132,13 @@ fn confirming(ui: Ui) -> impl IntoView {
                     .get()
                     .map_or_else(String::new, |confirmation| confirmation.action.into())
             })
-            .kind(ButtonKind::Danger),
+            .bind(move |button| {
+                let danger = ui.confirmation.get().is_none_or(|asked| asked.danger);
+                button.kind = if danger {
+                    ButtonKind::Danger
+                } else {
+                    ButtonKind::Primary
+                };
+            }),
         )
 }

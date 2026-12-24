@@ -181,3 +181,38 @@ fn areas_light() {
 fn areas_dark() {
     areas(ThemePreference::Dark, "dark");
 }
+
+fn imports(theme: ThemePreference, tag: &str) {
+    let mut bench = Bench::with_ai(theme);
+    bench.click("北境纪事");
+    bench.click("导入设定…");
+    shot(&mut bench, tag, "import-dialog");
+    bench.fill(
+        "旧设定",
+        "# 人物\n## 塞拉\n左手有烧伤。\n## 老塞拉\n账房的前任，十年前离开银港。\n## 维恩\n别名：渡鸦\n\n情报贩子，常在银港出没。\n\n- 只收现钱\n- 从不在白天见人\n### 动机\n替妹妹还债。\n# 地点\n## 北湾\n冬季封冻的渔港。",
+    );
+    bench.click_last("导入");
+    shot(&mut bench, tag, "proposals");
+    bench.click("维恩");
+    shot(&mut bench, tag, "proposal-open");
+    bench.click("维恩");
+    bench.click("塞拉");
+    shot(&mut bench, tag, "proposal-merge");
+    bench.click("用 AI 识别");
+    shot(&mut bench, tag, "extract-confirm");
+    bench.click("取消");
+    bench.click("加入 3 项");
+    shot(&mut bench, tag, "accepted");
+}
+
+#[test]
+#[ignore = "生成供人工检查的截图"]
+fn imports_light() {
+    imports(ThemePreference::Light, "light");
+}
+
+#[test]
+#[ignore = "生成供人工检查的截图"]
+fn imports_dark() {
+    imports(ThemePreference::Dark, "dark");
+}

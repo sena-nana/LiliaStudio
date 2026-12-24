@@ -35,6 +35,7 @@ use crate::{
         event::{Event, EventDraft, EventParticipantDraft, EventRepository},
         object_ref::{FieldLink, ObjectRef},
         project::{Project, ProjectDraft, ProjectRepository},
+        proposal::{Proposal, ProposalRepository, ProposalStatus},
         relation::{EntityRef, Relation, RelationDraft, RelationRepository},
     },
     services::{
@@ -46,6 +47,8 @@ use crate::{
             change_objects, delete_object, restore_object, undo_change, BatchChange, BatchUndo,
         },
         character_growth::create_trait_delta_record,
+        documents::{read_document, read_pasted},
+        extraction::extraction_batches,
         history::{
             link_field, list_versions, restore_version, write_object, ObjectContent,
             ObjectSnapshot, ObjectVersion, VersionSource,
@@ -58,6 +61,7 @@ use crate::{
             reset_builtin_prompt_templates, save_prompt_template, PromptTemplate,
             PromptTemplateDraft,
         },
+        proposals::{accept, propose, revise, split, undo_accept, AcceptUndo, ImportReport},
         rag::{
             chunks_requiring_embedding, embedding_index_status, index_project_chunks,
             load_vector_candidates_for_model, rank_vector_candidates, upsert_embedding,
@@ -68,6 +72,13 @@ use crate::{
         search::{semantic_search_results, SearchResult},
     },
 };
+
+/// 旧设定从哪里来。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportSource {
+    Text(String),
+    Files(Vec<PathBuf>),
+}
 
 const PREFERENCES_FILE: &str = "preferences.json";
 const CHUNK_CHARS: usize = 800;
@@ -485,6 +496,9 @@ impl Studio {
             .ok_or_else(|| format!("未知的 AI 接口：{}", job.provider_kind))?;
         let messages = match job.input()? {
             JobInput::EmbeddingIndex => return self.rebuild_index(project_id, &job.id),
+            JobInput::ImportExtract { proposals, .. } => {
+                return self.extract_proposals(&job.id, provider, &proposals)
+            }
             JobInput::AgentChat {
                 question,
                 template_id,
@@ -600,6 +614,63 @@ impl Studio {
         Ok(format!("索引已更新，新生成 {} 个切片向量", pending.len()))
     }
 
+    /// 一批失败时保留其他批次的结果；全部失败才算任务失败。
+    fn extract_proposals(
+        &self,
+        job_id: &str,
+        provider: AiProviderKind,
+        ids: &[String],
+    ) -> Result<String, String> {
+        let proposals = self.read(|connection| {
+            let repository = ProposalRepository::new(connection);
+            ids.iter()
+                .filter_map(|id| repository.get(id).transpose())
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        let batches = extraction_batches(proposals);
+        let total: usize = batches.iter().map(|batch| batch.len()).sum();
+        let (mut done, mut failed, mut reason) = (0, 0, None);
+        for batch in &batches {
+            let answer = self
+                .gateway
+                .chat(provider, batch.messages(), &|| self.is_cancelled(job_id));
+            if self.is_cancelled(job_id) {
+                return Ok(String::new());
+            }
+            match answer.and_then(|answer| batch.read(&answer)) {
+                Ok(recognized) => {
+                    done += recognized.len();
+                    self.write(|connection| {
+                        for (id, found) in recognized {
+                            revise(connection, &id, |content| {
+                                // 识别期间作者可能已经改过这一条。
+                                if !content.edited {
+                                    *content = found;
+                                }
+                            })?;
+                        }
+                        Ok(())
+                    })?;
+                }
+                Err(error) => {
+                    failed += batch.len();
+                    self.log_job(
+                        job_id,
+                        "warn",
+                        &format!("有 {} 条没有识别：{error}", batch.len()),
+                    )?;
+                    reason = Some(error);
+                }
+            }
+        }
+        match reason {
+            Some(error) if failed == total => Err(error),
+            _ if total == 0 => Ok("没有需要识别的内容".into()),
+            _ if done < total => Ok(format!("识别了 {done} 条，{} 条保持原样", total - done)),
+            _ => Ok(format!("识别了 {done} 条")),
+        }
+    }
+
     fn log_job(&self, job_id: &str, level: &str, message: &str) -> Result<(), String> {
         self.write(|connection| jobs::append_job_log(connection, job_id, level, message))
             .map(drop)
@@ -613,6 +684,138 @@ impl Studio {
 
     fn is_cancelled(&self, job_id: &str) -> bool {
         self.cancelled_jobs().contains(job_id)
+    }
+
+    // ---- 导入与待确认 ----
+
+    /// 把旧设定拆成待确认的内容，一个来源一组。任何一个文件读不了就都不导入。
+    /// 还没有项目时，读到内容后以来源的名称新建一个。
+    pub fn import_settings(
+        &self,
+        project_id: Option<&str>,
+        source: ImportSource,
+    ) -> Result<ImportReport, String> {
+        let documents = match source {
+            ImportSource::Text(text) => vec![("粘贴的文字".to_string(), read_pasted(&text))],
+            ImportSource::Files(paths) => paths
+                .iter()
+                .map(|path| {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    let blocks = fs::read(path)
+                        .map_err(|error| error.to_string())
+                        .and_then(|bytes| read_document(path, &bytes))
+                        .map_err(|error| format!("「{name}」没有导入：{error}"))?;
+                    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+                    Ok((stem.into_owned(), blocks))
+                })
+                .collect::<Result<Vec<_>, String>>()?,
+        };
+        let sources: Vec<_> = documents
+            .into_iter()
+            .map(|(source, blocks)| {
+                let contents = split(&source, blocks);
+                (source, contents)
+            })
+            .filter(|(_, contents)| !contents.is_empty())
+            .collect();
+        let Some((first, _)) = sources.first() else {
+            return Err("没有找到可以导入的文字".into());
+        };
+        let project = ProjectDraft {
+            name: first.clone(),
+            description: String::new(),
+        };
+        let report = self.write(|connection| {
+            let project_id = match project_id {
+                Some(id) => id.to_string(),
+                None => ProjectRepository::new(connection).create(project)?.id,
+            };
+            propose(connection, &project_id, sources)
+        })?;
+        if report.added == 0 {
+            return Err("这些内容已经在待确认里".into());
+        }
+        Ok(report)
+    }
+
+    pub fn proposals(&self, project_id: &str) -> Result<Vec<Proposal>, String> {
+        self.read(|connection| ProposalRepository::new(connection).list_pending(project_id))
+    }
+
+    pub fn rename_proposal(&self, id: &str, name: &str) -> Result<(), String> {
+        required(name, "请填写名称")?;
+        self.write(|connection| {
+            revise(connection, id, |content| {
+                content.name = name.trim().into();
+                content.edited = true;
+            })
+        })
+    }
+
+    pub fn classify_proposal(
+        &self,
+        id: &str,
+        entity_type: &str,
+        entry_type: &str,
+    ) -> Result<(), String> {
+        self.write(|connection| {
+            revise(connection, id, |content| {
+                content.entity_type = entity_type.into();
+                content.entry_type = entry_type.into();
+                content.edited = true;
+            })
+        })
+    }
+
+    /// 明确选了补充到哪里或单独新建，就视为要加入。
+    pub fn merge_proposal(&self, id: &str, target: Option<EntityRef>) -> Result<(), String> {
+        self.change_proposals(&[id.into()], |proposal| {
+            proposal.content.merge = target.clone();
+            proposal.content.selected = true;
+            proposal.content.edited = true;
+        })
+    }
+
+    pub fn select_proposals(&self, ids: &[String], selected: bool) -> Result<(), String> {
+        self.change_proposals(ids, |proposal| proposal.content.selected = selected)
+    }
+
+    fn change_proposals(
+        &self,
+        ids: &[String],
+        change: impl Fn(&mut Proposal),
+    ) -> Result<(), String> {
+        self.write(|connection| {
+            let repository = ProposalRepository::new(connection);
+            for id in ids {
+                if let Some(mut proposal) = repository.get(id)? {
+                    change(&mut proposal);
+                    repository.save_content(id, &proposal.content)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// 在一个事务里全部加入资料，返回撤销所需的信息。
+    pub fn accept_proposals(&self, ids: &[String]) -> Result<AcceptUndo, String> {
+        self.write(|connection| accept(connection, ids))
+    }
+
+    pub fn undo_accept(&self, undo: &AcceptUndo) -> Result<(), String> {
+        self.write(|connection| undo_accept(connection, undo))
+    }
+
+    pub fn dismiss_proposals(&self, ids: &[String]) -> Result<(), String> {
+        self.write(|connection| {
+            ProposalRepository::new(connection).set_status(ids, ProposalStatus::Dismissed)
+        })
+    }
+
+    pub fn restore_proposals(&self, ids: &[String]) -> Result<(), String> {
+        self.write(|connection| {
+            ProposalRepository::new(connection).set_status(ids, ProposalStatus::Pending)
+        })
     }
 
     // ---- 提示词模板 ----

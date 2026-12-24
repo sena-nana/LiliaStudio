@@ -66,6 +66,11 @@ pub enum JobInput {
         constraints: String,
     },
     EmbeddingIndex,
+    /// 识别待确认内容的类型和字段。
+    ImportExtract {
+        source: String,
+        proposals: Vec<String>,
+    },
 }
 
 impl JobInput {
@@ -74,6 +79,7 @@ impl JobInput {
             Self::AgentChat { .. } => "agentChat",
             Self::Simulation { .. } => "simulation",
             Self::EmbeddingIndex => "embeddingIndex",
+            Self::ImportExtract { .. } => "importExtract",
         }
     }
 
@@ -82,6 +88,7 @@ impl JobInput {
             Self::AgentChat { question, .. } => question.trim().to_string(),
             Self::Simulation { scenario, .. } => scenario.trim().to_string(),
             Self::EmbeddingIndex => "重建向量索引".into(),
+            Self::ImportExtract { source, .. } => format!("识别「{source}」"),
         }
     }
 }

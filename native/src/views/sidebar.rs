@@ -107,6 +107,7 @@ fn project_menu(ui: Ui) -> impl IntoView {
             action_menu_item("归档当前项目")
                 .disabled(move || !has_project())
                 .on_cx(send::<_, Activate>(Msg::ArchiveProject)),
+            action_menu_item("导入设定…").on_cx(send::<_, Activate>(Msg::OpenImport)),
             action_menu_item("导入项目…").on_cx(send::<_, Activate>(Msg::Import)),
         ))
 }

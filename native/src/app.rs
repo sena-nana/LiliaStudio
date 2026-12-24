@@ -19,11 +19,14 @@ use ameya_core::{
     services::{
         audit::{audit_snapshot, disputed_rumors},
         batch::{BatchChange, BatchUndo},
+        documents::EXTENSIONS,
+        extraction::extraction_chars,
         jobs::{AiJob, JobInput},
         prompts::PromptTemplateDraft,
+        proposals::AcceptUndo,
         search::SearchResult,
     },
-    studio::{Preferences, Studio, ThemePreference},
+    studio::{ImportSource, Preferences, Studio, ThemePreference},
 };
 use nana_ui::{
     code_editor::{RichEditCommand, RichTextEditor},
@@ -56,8 +59,8 @@ use crate::{
     rich_convert::mention_object,
     runner::JobRunner,
     ui::{
-        objects, parse_entity, title_of, Area, AssistantTab, Editor, EditorKey, Kind, Panel,
-        ProviderCheck, Selection, SettingsPage, Shelf, Ui, SUBJECT, TITLE,
+        objects, parse_entity, title_of, Area, AssistantTab, AuditTab, Editor, EditorKey, Kind,
+        Panel, ProviderCheck, Selection, SettingsPage, Shelf, Ui, SUBJECT, TITLE,
     },
     views::{self, mentions::MENU_WIDTH},
 };
@@ -72,6 +75,8 @@ const RECENT_KEPT: usize = 40;
 const JOB_POLL: Duration = Duration::from_millis(800);
 const DIALOG_EXPORT: u64 = 1;
 const DIALOG_IMPORT: u64 = 2;
+const DIALOG_DOCUMENTS: u64 = 3;
+const EXTRACT: &str = "importExtract";
 const NOTICE_LAYER: i32 = 2000;
 
 /// 决定应用打开哪一份数据；测试用它换成临时目录和假的 AI 网关。
@@ -173,6 +178,15 @@ impl<S: StudioSource> AmeyaApp<S> {
         Ok(())
     }
 
+    fn load_proposals(&self) -> Result<(), String> {
+        let proposals = match self.ui.project_id.get_untracked() {
+            Some(project) => self.studio()?.proposals(&project)?,
+            None => Vec::new(),
+        };
+        self.ui.proposals.set(proposals);
+        Ok(())
+    }
+
     fn enter_project(&mut self, id: Option<String>) -> Result<(), String> {
         self.ui.project_id.set(id);
         self.ui.filter.set(String::new());
@@ -187,6 +201,9 @@ impl<S: StudioSource> AmeyaApp<S> {
         self.edit(None);
         self.load_library()?;
         self.ui.enter_audit();
+        self.ui.audit_tab.set(AuditTab::Problems);
+        self.ui.proposal_open.set(None);
+        self.load_proposals()?;
         self.load_jobs()?;
         self.save_preferences()
     }
@@ -791,6 +808,113 @@ impl<S: StudioSource> AmeyaApp<S> {
         Ok(())
     }
 
+    // ---- 导入与待确认 ----
+
+    fn import_settings(&mut self, source: ImportSource) -> Result<(), String> {
+        let project = self.ui.project_id.get_untracked();
+        let report = self.studio()?.import_settings(project.as_deref(), source)?;
+        self.ui.import_dialog.set(false);
+        self.ui.import_text.set(String::new());
+        if project.is_none() {
+            self.load_projects()?;
+            self.enter_project(Some(report.project_id))?;
+        } else {
+            self.load_proposals()?;
+        }
+        self.ui.proposal_open.set(None);
+        self.ui.audit_tab.set(AuditTab::Proposals);
+        self.ui.area.set(Area::Audit);
+        if report.repeated > 0 {
+            self.notify(
+                format!("另有 {} 条已经在待确认里", report.repeated),
+                ToastTone::Info,
+            );
+        }
+        Ok(())
+    }
+
+    fn accept_proposals(&mut self) -> Result<(), String> {
+        let ids: Vec<_> = self.ui.proposals.with_untracked(|proposals| {
+            proposals
+                .iter()
+                .filter(|proposal| proposal.content.selected)
+                .map(|proposal| proposal.id.clone())
+                .collect()
+        });
+        let undo = self.studio()?.accept_proposals(&ids)?;
+        self.reload_after_import()?;
+        let text = match (undo.created.len(), undo.merged.len()) {
+            (created, 0) => format!("已加入 {created} 项"),
+            (0, merged) => format!("已补充 {merged} 项"),
+            (created, merged) => format!("已加入 {created} 项，补充 {merged} 项"),
+        };
+        self.post(Notice::message(text, ToastTone::Success).action("撤销", Msg::UndoAccept(undo)));
+        Ok(())
+    }
+
+    fn undo_accept(&mut self, undo: &AcceptUndo) -> Result<(), String> {
+        self.studio()?.undo_accept(undo)?;
+        self.reload_after_import()?;
+        self.ui.audit_tab.set(AuditTab::Proposals);
+        self.notify("已撤销，内容回到待确认", ToastTone::Success);
+        Ok(())
+    }
+
+    /// 打开着的档案可能也有改动，重新读取。
+    fn reload_after_import(&mut self) -> Result<(), String> {
+        self.load_library()?;
+        self.load_proposals()?;
+        let selection = self.ui.selection.get_untracked().filter(|selection| {
+            selection.entity().is_none_or(|entity| {
+                self.ui
+                    .library
+                    .with_untracked(|library| title_of(library, entity).is_some())
+            })
+        });
+        self.edit(selection);
+        Ok(())
+    }
+
+    fn ask_extract(&mut self, source: String, proposals: Vec<String>) -> Result<(), String> {
+        let Ok(provider) = self.chosen_provider() else {
+            self.post(
+                Notice::message("还没有启用 AI 服务", ToastTone::Info)
+                    .action("去设置", Msg::OpenSettings(SettingsPage::Providers)),
+            );
+            return Ok(());
+        };
+        let chosen: Vec<_> = self.ui.proposals.with_untracked(|pending| {
+            pending
+                .iter()
+                .filter(|proposal| proposals.contains(&proposal.id))
+                .cloned()
+                .collect()
+        });
+        let chars = extraction_chars(&chosen);
+        if chars == 0 {
+            return Err("这一组都已经改过，不需要识别".into());
+        }
+        let confirmation = Confirmation {
+            title: "用 AI 识别类型和字段",
+            detail: format!(
+                "会把「{source}」的 {chars} 字发送给 {}。结果仍要由你确认，改过的条目不会变。",
+                provider.label()
+            )
+            .into(),
+            action: "发送并识别",
+            danger: false,
+        };
+        self.confirm(
+            confirmation,
+            Msg::Extract {
+                provider,
+                source,
+                proposals,
+            },
+        );
+        Ok(())
+    }
+
     // ---- 关系与成长 ----
 
     fn current_entity(&self) -> Result<EntityRef, String> {
@@ -869,6 +993,15 @@ impl<S: StudioSource> AmeyaApp<S> {
             _ => false,
         };
         let finished = self.ui.jobs.with(|old| newly_finished(old, &jobs));
+        // 识别结果一批一批写入，边识别边更新。
+        if jobs
+            .iter()
+            .filter(|job| job.is_active())
+            .chain(&finished)
+            .any(|job| job.job_type == EXTRACT)
+        {
+            self.load_proposals()?;
+        }
         self.poll_at = jobs
             .iter()
             .any(AiJob::is_active)
@@ -886,6 +1019,10 @@ impl<S: StudioSource> AmeyaApp<S> {
         if input == JobInput::EmbeddingIndex {
             self.load_index();
         } else if watching {
+            return Ok(());
+        }
+        if job.job_type == EXTRACT && job.status == "succeeded" {
+            self.notify(job.output_text.clone(), ToastTone::Success);
             return Ok(());
         }
         let (text, tone) = if job.status == "succeeded" {
@@ -1238,9 +1375,7 @@ impl<S: StudioSource> AmeyaApp<S> {
             message.confirmation()
         };
         if let Some(confirmation) = confirmation {
-            self.ui.confirmation.set(Some(confirmation));
-            self.ui.confirming.set(true);
-            self.confirming = Some(message);
+            self.confirm(confirmation, message);
             return;
         }
         self.finish(message, cx, context, update);
@@ -1252,6 +1387,12 @@ impl<S: StudioSource> AmeyaApp<S> {
             Msg::Open(entity) => selection.as_ref().and_then(Selection::entity) == Some(entity),
             _ => false,
         })
+    }
+
+    fn confirm(&mut self, confirmation: Confirmation, message: Msg) {
+        self.ui.confirmation.set(Some(confirmation));
+        self.ui.confirming.set(true);
+        self.confirming = Some(message);
     }
 
     fn finish(
@@ -1335,6 +1476,56 @@ impl<S: StudioSource> AmeyaApp<S> {
             Msg::Batch(change) => self.batch(change)?,
             Msg::UndoBatch(undo) => self.undo_batch(&undo)?,
             Msg::Resolve(entity, change) => self.resolve(entity, change)?,
+
+            Msg::OpenImport => self.ui.import_dialog.set(true),
+            Msg::CloseImport => self.ui.import_dialog.set(false),
+            Msg::PickDocuments => update.window_commands.push(WindowCommand::OpenFileDialog {
+                id: context.window_id(),
+                request: FileDialogRequest::new(DIALOG_DOCUMENTS, FileDialogKind::OpenFiles)
+                    .title("选择旧设定")
+                    .filters([FileFilter::new("Markdown、文本和 Word", EXTENSIONS)]),
+            }),
+            Msg::ImportSettings(source) => self.import_settings(source)?,
+            Msg::SelectProposals { ids, selected } => {
+                self.studio()?.select_proposals(&ids, selected)?;
+                self.load_proposals()?;
+            }
+            Msg::RenameProposal { id, name } => {
+                let renamed = self.studio()?.rename_proposal(&id, &name);
+                self.load_proposals()?;
+                renamed?;
+            }
+            Msg::ClassifyProposal(id, shelf) => {
+                let kind = shelf.kind.slug();
+                self.studio()?
+                    .classify_proposal(&id, kind, &shelf.entry_type)?;
+                self.load_proposals()?;
+            }
+            Msg::MergeProposal(id, target) => {
+                self.studio()?.merge_proposal(&id, target)?;
+                self.load_proposals()?;
+            }
+            Msg::DismissProposals(ids) => {
+                self.studio()?.dismiss_proposals(&ids)?;
+                self.load_proposals()?;
+                self.post(
+                    Notice::message(format!("已移除 {} 条", ids.len()), ToastTone::Info)
+                        .action("撤销", Msg::RestoreProposals(ids)),
+                );
+            }
+            Msg::RestoreProposals(ids) => {
+                self.studio()?.restore_proposals(&ids)?;
+                self.load_proposals()?;
+            }
+            Msg::AcceptProposals => self.accept_proposals()?,
+            Msg::UndoAccept(undo) => self.undo_accept(&undo)?,
+            Msg::AskExtract { source, proposals } => self.ask_extract(source, proposals)?,
+            Msg::Extract {
+                provider,
+                source,
+                proposals,
+            } => self.submit(provider, JobInput::ImportExtract { source, proposals })?,
+
             Msg::KeepIssue { key, reason } => self.keep_issue(key, reason)?,
             Msg::UnkeepIssue(key) => {
                 self.studio()?.unkeep_issue(&self.project_id()?, &key)?;
@@ -1915,8 +2106,8 @@ impl<S: StudioSource> ApplicationState for AmeyaApp<S> {
                     self.notify(format!("无法打开文件对话框：{error:?}"), ToastTone::Danger);
                     return RuntimeProgramUpdate::redraw_all();
                 }
-                if let Some(path) = result.paths.first() {
-                    context.dispatch(dialog_message(result.id, path.clone()));
+                if let Some(message) = dialog_message(result.id, &result.paths) {
+                    context.dispatch(message);
                 }
             }
             WindowEvent::FileDialogRejected { .. } => {
@@ -2002,12 +2193,13 @@ fn newly_finished(old: &[AiJob], new: &[AiJob]) -> Vec<AiJob> {
         .collect()
 }
 
-fn dialog_message(id: u64, path: PathBuf) -> Msg {
-    if id == DIALOG_EXPORT {
-        Msg::ExportTo(path)
-    } else {
-        Msg::ImportFrom(path)
-    }
+fn dialog_message(id: u64, paths: &[PathBuf]) -> Option<Msg> {
+    let path = paths.first()?.clone();
+    Some(match id {
+        DIALOG_EXPORT => Msg::ExportTo(path),
+        DIALOG_DOCUMENTS => Msg::ImportSettings(ImportSource::Files(paths.to_vec())),
+        _ => Msg::ImportFrom(path),
+    })
 }
 
 fn archive_filter() -> FileFilter {

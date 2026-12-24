@@ -202,7 +202,10 @@ impl Bench {
         let point = self
             .nodes()
             .into_iter()
-            .filter(|node| node.role == "button" && node.label.as_deref() == Some(label))
+            .filter(|node| {
+                matches!(node.role.as_str(), "button" | "option")
+                    && node.label.as_deref() == Some(label)
+            })
             .map(|node| {
                 (
                     node.bounds.x + node.bounds.width / 2.0,

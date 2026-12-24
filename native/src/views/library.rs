@@ -58,14 +58,23 @@ fn collection(ui: Ui, shelf: Shelf) -> impl IntoView {
     let kind = shelf.kind;
     column().css(css! { width: 100%; height: 100%; }).children((
         when(blank, move || {
+            let fresh = ui
+                .library
+                .with_untracked(|library| objects(library).is_empty());
             super::centered(
                 empty_state(format!("还没有{}", empty.label()))
                     .message(Some(Arc::from(purpose(empty.kind))))
                     .icon(empty.icon())
-                    .action(primary(
-                        format!("新建{}", empty.label()),
-                        Msg::New(empty.clone()),
-                    )),
+                    .action(row().css(css! { gap: theme(space-sm); }).children((
+                        fresh.then(|| primary("导入已有设定", Msg::OpenImport)),
+                        action(format!("新建{}", empty.label()), Msg::New(empty.clone())).kind(
+                            if fresh {
+                                ButtonKind::Subtle
+                            } else {
+                                ButtonKind::Primary
+                            },
+                        ),
+                    ))),
             )
         }),
         when(

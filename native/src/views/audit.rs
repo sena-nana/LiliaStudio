@@ -21,16 +21,48 @@ use nana_ui::{
 };
 
 use super::{
-    action, body, centered, group_block, reading_column, reading_style, reading_title, row_action,
-    strong, typed, Msg,
+    action, body, centered, group_block, proposals, reading_column, reading_style, reading_title,
+    row_action, strong, switcher, tab, typed, Msg,
 };
-use crate::ui::{send, Ui};
+use crate::ui::{send, AuditTab, Ui};
 
 /// 按钮上的说法最多写几个字，全文在标题里。
 const CLAIM_CHARS: usize = 12;
 
 pub fn page(ui: Ui) -> impl IntoView {
-    let empty = move || ui.issues.with(Vec::is_empty);
+    let current = computed(move || {
+        if ui.proposals.with(Vec::is_empty) {
+            AuditTab::Problems
+        } else {
+            ui.audit_tab.get()
+        }
+    });
+    dynamic(current, move |tab| match tab {
+        AuditTab::Problems => problems(ui).into_any(),
+        AuditTab::Proposals => proposals::page(ui).into_any(),
+    })
+}
+
+/// 只有一类内容时不显示。
+pub fn tabs(ui: Ui) -> impl IntoView {
+    when(
+        move || ui.proposals.with(|proposals| !proposals.is_empty()),
+        move || {
+            switcher(
+                "检查",
+                [
+                    tab(AuditTab::Problems, tabler::SHIELD_CHECK, "问题"),
+                    tab(AuditTab::Proposals, tabler::CHECKLIST, "待确认"),
+                ],
+                ui.audit_tab,
+                move |tab| ui.audit_tab.set(tab),
+            )
+        },
+    )
+}
+
+fn problems(ui: Ui) -> impl IntoView {
+    let empty = move || ui.issues.with(Vec::is_empty) && ui.proposals.with(Vec::is_empty);
     column().css(css! { width: 100%; height: 100%; }).children((
         when(empty, || {
             centered(
@@ -72,7 +104,7 @@ fn content(ui: Ui) -> impl IntoView {
         })
     });
     reading_column((
-        reading_title("检查", ()),
+        reading_title("检查", tabs(ui)),
         when(
             move || problems.with(Vec::is_empty),
             || {

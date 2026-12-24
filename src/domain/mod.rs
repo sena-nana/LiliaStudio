@@ -7,5 +7,6 @@ pub mod entry_rich_text;
 pub mod event;
 pub mod object_ref;
 pub mod project;
+pub mod proposal;
 pub mod relation;
 pub mod shared;

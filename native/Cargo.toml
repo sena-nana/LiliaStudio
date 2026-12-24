@@ -15,7 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 ameya-core = { path = ".." }
-nana-ui = { git = "https://github.com/sena-nana/NanaUI", rev = "df5d957df490b44becfbd1d5e9a7122ed1e03f98", default-features = false, features = ["hosted", "bundled-fonts", "view-macro", "graph-canvas", "rich-text", "icons-tabler"] }
+nana-ui = { git = "https://github.com/sena-nana/NanaUI", rev = "d6b6d32422ae307bca45e9f55a9b71655937c0ab", default-features = false, features = ["hosted", "bundled-fonts", "view-macro", "graph-canvas", "rich-text", "icons-tabler"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 # NanaUI 按 winit 0.31.0-beta.4 编译，beta.5 改了事件循环签名；随 NanaUI 升级再放开。
@@ -34,5 +34,5 @@ keyring = { version = "3.6.3", features = ["apple-native"] }
 keyring = { version = "3.6.3", features = ["linux-native-sync-persistent"] }
 
 [dev-dependencies]
-nana-ui-devtools = { git = "https://github.com/sena-nana/NanaUI", rev = "df5d957df490b44becfbd1d5e9a7122ed1e03f98", features = ["headless-host"] }
+nana-ui-devtools = { git = "https://github.com/sena-nana/NanaUI", rev = "d6b6d32422ae307bca45e9f55a9b71655937c0ab", features = ["headless-host"] }
 tempfile = "3.27.0"
