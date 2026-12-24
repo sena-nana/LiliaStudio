@@ -10,10 +10,9 @@ use nana_ui::{
     ButtonKind,
 };
 
-use super::{action, area_field, buttons, field, muted, primary, Msg};
+use super::{action, area_field, buttons, field, primary, Msg};
 use crate::{
     forms::ProjectFormStoreFields,
-    message::LeaveChoice,
     ui::{send, Ui},
 };
 
@@ -27,7 +26,7 @@ pub fn layer(ui: Ui, host: EntityRef<OverlayHost>) -> impl IntoView {
     layout.height = Some(LengthSpec::Percent(100.0));
     widget(overlay)
         .entity_ref(host)
-        .children((project(ui), leaving(ui), confirming(ui)))
+        .children((project(ui), confirming(ui)))
 }
 
 fn project(ui: Ui) -> impl IntoView {
@@ -68,30 +67,6 @@ fn project(ui: Ui) -> impl IntoView {
                 },
                 Msg::SaveProject,
             ),
-        )))
-}
-
-fn leaving(ui: Ui) -> impl IntoView {
-    widget(Dialog::new("有未保存的修改"))
-        .open(ui.leaving)
-        .on_cx(|_, event: &DialogToggled, cx| {
-            if !event.open {
-                cx.dispatch_program_all(Msg::Leave(LeaveChoice::Stay));
-            }
-        })
-        .body(column().css(css! { width: 100%; }).children(muted(move || {
-            let title = ui.editing_title();
-            let title = title.trim();
-            if title.is_empty() {
-                "当前内容还没有保存，离开后会丢失。".into()
-            } else {
-                format!("「{title}」的修改还没有保存，离开后会丢失。")
-            }
-        })))
-        .footer(buttons().children((
-            action("取消", Msg::Leave(LeaveChoice::Stay)),
-            action("放弃修改", Msg::Leave(LeaveChoice::Discard)),
-            primary("保存并继续", Msg::Leave(LeaveChoice::Save)),
         )))
 }
 

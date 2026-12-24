@@ -11,10 +11,9 @@ use nana_ui_devtools::headless::HeadlessFileDialog;
 use support::Bench;
 
 #[test]
-fn opening_an_object_loads_its_draft_and_saving_keeps_untouched_fields() {
+fn leaving_a_passage_saves_it_and_keeps_untouched_fields() {
     let mut bench = Bench::sample();
-    bench.click("角色");
-    bench.click("艾琳");
+    bench.open("角色", "艾琳");
     let before = bench
         .library()
         .characters
@@ -23,9 +22,8 @@ fn opening_an_object_loads_its_draft_and_saving_keeps_untouched_fields() {
         .unwrap();
     assert!(!bench.ui().dirty());
 
-    bench.fill("动机", "弄清是谁偷走了矿脉");
-    assert!(bench.ui().dirty());
-    bench.press("s", true);
+    bench.write("动机", "弄清是谁偷走了矿脉");
+    bench.leave();
 
     assert!(!bench.ui().dirty());
     let after = bench
@@ -64,28 +62,34 @@ fn first_run_creates_a_project_and_an_object() {
     bench.click("创建");
     assert_eq!(bench.ui().projects.get_untracked()[0].name, "雾港");
 
-    bench.click("新建词条");
-    bench.fill("标题", "灯塔");
-    bench.click("创建");
-    assert_eq!(bench.stored().entries[0].title, "灯塔");
-    bench.fill("类型", "地点");
-    bench.click("保存");
+    bench.click("地点");
+    bench.click("新建地点");
+    // 新对象直接从名称写起，回车接着写第一段。
+    bench.type_text("灯塔");
+    bench.press("Enter", false);
+    bench.type_text("照亮整个雾港。");
+    bench.leave();
     let entries = bench.stored().entries;
-    assert_eq!((entries.len(), entries[0].entry_type.as_str()), (1, "地点"));
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        (
+            entries[0].title.as_str(),
+            entries[0].entry_type.as_str(),
+            entry_rich_text_to_plain_text(&entries[0].summary)
+        ),
+        ("灯塔", "地点", "照亮整个雾港。".into())
+    );
 }
 
 #[test]
-fn invalid_draft_is_explained_and_not_saved() {
+fn an_emptied_name_comes_back_with_an_explanation() {
     let mut bench = Bench::sample();
-    bench.click("北方城墙");
-    bench.fill("标题", "");
-    bench.click("保存");
-    let error = bench
-        .ui()
-        .form_error
-        .get_untracked()
-        .expect("应显示校验错误");
-    bench.assert_sees(&error);
+    bench.open("地点", "北方城墙");
+    bench.write("名称", "");
+    bench.leave();
+    bench.assert_sees("名称不能为空，已恢复为「北方城墙」。");
+    assert_eq!(bench.ui().editing_title(), "北方城墙");
+    assert!(!bench.ui().dirty());
     assert!(bench
         .stored()
         .entries
@@ -94,46 +98,127 @@ fn invalid_draft_is_explained_and_not_saved() {
 }
 
 #[test]
-fn leaving_unsaved_changes_asks_first() {
+fn moving_on_saves_without_asking() {
     let mut bench = Bench::sample();
-    bench.click("北方城墙");
-    bench.fill("标题", "北方长城");
+    let titled = |bench: &Bench, title: &str| {
+        bench
+            .stored()
+            .entries
+            .iter()
+            .any(|item| item.title == title)
+    };
+    bench.open("地点", "北方城墙");
+    bench.write("名称", "北方长城");
+    bench.click("时间线");
+    assert!(!bench.dialog_open());
+    assert!(titled(&bench, "北方长城"));
 
-    // 切换工作区不丢草稿，也不打断。
-    bench.press("3", true);
-    bench.press("1", true);
-    assert_eq!(bench.ui().editing_title(), "北方长城");
-
-    bench.click("月光金属");
-    bench.assert_sees("有未保存的修改");
-    bench.click("取消");
-    assert_eq!(bench.ui().editing_title(), "北方长城");
-
-    bench.click("月光金属");
-    bench.click("保存并继续");
-    assert_eq!(bench.ui().editing_title(), "月光金属");
-    assert!(bench
-        .stored()
-        .entries
-        .iter()
-        .any(|item| item.title == "北方长城"));
-
-    bench.fill("标题", "日光金属");
-    bench.click("角色");
-    bench.click("放弃修改");
-    assert!(!bench.ui().dirty());
-    assert!(bench
-        .stored()
-        .entries
-        .iter()
-        .any(|item| item.title == "月光金属"));
+    bench.open("物品", "月光金属");
+    bench.write("名称", "日光金属");
+    bench.press("k", true);
+    bench.type_text("塞拉");
+    bench.press("Enter", false);
+    assert_eq!(bench.ui().editing_title(), "塞拉");
+    assert!(titled(&bench, "日光金属"));
 }
 
 #[test]
-fn closing_the_window_with_unsaved_changes_asks_first() {
+fn a_pause_in_typing_saves_and_keeps_the_caret_in_place() {
     let mut bench = Bench::sample();
-    bench.click("北方城墙");
-    bench.fill("标题", "北方长城");
+    bench.open("角色", "罗恩");
+    let motives = |bench: &Bench| {
+        let stored = bench.stored().characters;
+        let ron = stored.into_iter().find(|item| item.name == "罗恩");
+        ron.unwrap().motivations
+    };
+    bench.write("动机", "弥补");
+    bench.wait("自动保存", |bench| !bench.ui().dirty());
+    assert_eq!(motives(&bench), "弥补");
+    bench.type_text("过错");
+    bench.leave();
+    assert_eq!(motives(&bench), "弥补过错");
+}
+
+#[test]
+fn a_half_written_name_waits_until_the_field_is_left() {
+    let mut bench = Bench::sample();
+    bench.open("角色", "罗恩");
+    bench.write("名称", "罗");
+    std::thread::sleep(std::time::Duration::from_millis(1700));
+    bench.settle();
+    assert!(bench.ui().dirty());
+    assert!(bench
+        .stored()
+        .characters
+        .iter()
+        .any(|item| item.name == "罗恩"));
+}
+
+#[test]
+fn escape_abandons_what_was_just_typed() {
+    let mut bench = Bench::sample();
+    bench.open("角色", "罗恩");
+    let before = bench.ui().forms.get_untracked();
+    bench.write("动机", "写错了");
+    // 停顿时已经存过一次，放弃后库里也要回到原来的内容。
+    bench.wait("自动保存", |bench| !bench.ui().dirty());
+    bench.press("Escape", false);
+    assert_eq!(bench.ui().forms.get_untracked(), before);
+    assert!(bench.ui().writing.get_untracked().is_none());
+    assert!(!bench.ui().dirty());
+    assert!(bench
+        .stored()
+        .characters
+        .iter()
+        .all(|item| item.motivations != "写错了"));
+}
+
+#[test]
+fn a_nameless_draft_is_kept_only_when_something_was_written() {
+    let mut bench = Bench::sample();
+    let count = bench.stored().characters.len();
+    bench.click("角色");
+    bench.click("新建");
+    bench.click("事件");
+    assert_eq!(bench.stored().characters.len(), count);
+
+    bench.click("角色");
+    bench.click("新建");
+    bench.write("简介", "雾港来的信使。");
+    bench.click("事件");
+    assert!(bench
+        .stored()
+        .characters
+        .iter()
+        .any(|item| item.name == "未命名角色" && item.summary == "雾港来的信使。"));
+}
+
+#[test]
+fn reading_a_character_shows_no_form_controls() {
+    let mut bench = Bench::sample();
+    bench.open("角色", "艾琳");
+    assert!(bench.ui().writing.get_untracked().is_none());
+    for control in ["阵营", "别名", "标签", "关联对象", "特质"] {
+        assert!(
+            !bench.nodes().iter().any(
+                |node| node.label.as_deref() == Some(control) && node.role.starts_with("text-")
+            ),
+            "平时不应显示「{control}」"
+        );
+    }
+    bench.menu("属性");
+    bench.write("别名", "守夜人队长，雪枭");
+    bench.leave();
+    let stored = bench.stored().characters;
+    let erin = stored.iter().find(|item| item.name == "艾琳").unwrap();
+    assert_eq!(erin.aliases, ["守夜人队长", "雪枭"]);
+}
+
+#[test]
+fn closing_the_window_saves_first() {
+    let mut bench = Bench::sample();
+    bench.open("地点", "北方城墙");
+    bench.write("名称", "北方长城");
     bench
         .host()
         .runtime()
@@ -141,17 +226,19 @@ fn closing_the_window_with_unsaved_changes_asks_first() {
             id: WindowId::PRIMARY,
         });
     bench.settle();
-    bench.assert_sees("有未保存的修改");
-    bench.click("取消");
-    assert_eq!(bench.ui().editing_title(), "北方长城");
+    assert!(!bench.dialog_open());
+    assert!(bench
+        .stored()
+        .entries
+        .iter()
+        .any(|item| item.title == "北方长城"));
 }
 
 #[test]
 fn deleting_can_be_undone_from_the_notice() {
     let mut bench = Bench::sample();
-    bench.click("北方城墙");
-    bench.click("更多操作");
-    bench.click("删除");
+    bench.open("地点", "北方城墙");
+    bench.menu("删除");
     assert!(bench
         .stored()
         .entries
@@ -171,8 +258,8 @@ fn editing_an_event_keeps_its_participants() {
     bench.click("事件");
     bench.click("饥荒之夜");
     let count = bench.stored().participants.len();
-    bench.fill("结果", "商会失去了信誉。");
-    bench.click("保存");
+    bench.write("结果", "商会失去了信誉。");
+    bench.leave();
     let stored = bench.stored();
     assert_eq!(stored.participants.len(), count);
     assert!(stored
@@ -186,7 +273,6 @@ fn deleting_a_relation_can_be_undone() {
     let mut bench = Bench::sample();
     bench.click("角色");
     bench.click("艾琳");
-    bench.click("关系");
     let count = bench.stored().relations.len();
     bench.click("删除关系");
     assert_eq!(bench.stored().relations.len(), count - 1);
@@ -198,12 +284,18 @@ fn deleting_a_relation_can_be_undone() {
 fn adopting_a_suggestion_creates_a_relation() {
     let mut bench = Bench::sample();
     let count = bench.stored().relations.len();
-    bench.click("月光金属");
-    bench.click("关系");
+    bench.open("物品", "月光金属");
+    bench.menu("添加关系");
     bench.assert_sees("文中提到对方");
+    bench.revealed();
+    let save = bench
+        .nodes()
+        .into_iter()
+        .find(|node| node.label.as_deref() == Some("保存关系"))
+        .expect("没有保存按钮");
+    assert!(save.bounds.y + save.bounds.height < 800.0);
     bench.click("采纳");
     assert_eq!(bench.stored().relations.len(), count + 1);
-    bench.assert_sees("关系 2");
 }
 
 #[test]
@@ -227,7 +319,7 @@ fn palette_finds_objects_by_content_and_toggles_with_the_shortcut() {
 #[test]
 fn asking_runs_in_the_background_and_the_answer_can_become_an_entry() {
     let mut bench = Bench::with_ai(ThemePreference::Light);
-    bench.press("5", true);
+    bench.press("4", true);
     bench.fill("问题", "艾琳为什么追查矿脉？");
     bench.click("发送");
     bench.wait("回答完成", |bench| bench.sees("存为词条"));
@@ -236,7 +328,6 @@ fn asking_runs_in_the_background_and_the_answer_can_become_an_entry() {
     assert!(job.references.iter().any(|item| item.title == "艾琳"));
 
     bench.click("存为词条");
-    bench.click("创建");
     let entries = bench.stored().entries;
     let entry = entries
         .iter()
@@ -248,7 +339,7 @@ fn asking_runs_in_the_background_and_the_answer_can_become_an_entry() {
 #[test]
 fn without_an_ai_service_the_assistant_points_to_settings() {
     let mut bench = Bench::sample();
-    bench.press("5", true);
+    bench.press("4", true);
     bench.click("去设置");
     bench.assert_sees("接口地址");
 }
@@ -302,35 +393,20 @@ fn archived_project_returns_with_undo() {
 #[test]
 fn typing_at_inserts_a_mention_that_follows_renames() {
     let mut bench = Bench::sample();
-    bench.click("银港商会");
+    bench.open("组织", "银港商会");
     let before = bench.stored().references.len();
     bench.focus("正文");
     bench.press("End", true);
     bench.type_text("常与@");
-    bench.press("Shift", false);
-    let nodes = bench.nodes();
-    let bounds = |name: &str| {
-        nodes
-            .iter()
-            .filter(|node| {
-                node.label
-                    .as_deref()
-                    .is_some_and(|label| label.starts_with(name))
-            })
-            .map(|node| &node.bounds)
-            .max_by(|a, b| a.x.total_cmp(&b.x))
-            .unwrap()
-    };
-    let (row, save) = (bounds("艾琳"), bounds("保存"));
-    assert!(row.x > 300.0, "菜单没有艾琳：{row:?}");
-    assert!(
-        row.y + row.height <= save.y,
-        "菜单被保存栏挡住：{row:?} {save:?}"
-    );
+    let row = bench
+        .nodes()
+        .into_iter()
+        .find(|node| node.label.as_deref() == Some("艾琳"))
+        .expect("菜单没有艾琳");
+    assert!(row.bounds.x > 300.0 && row.bounds.y + row.bounds.height < 800.0);
     bench.type_text("艾");
     bench.press("Enter", false);
     bench.type_text("交涉。");
-    assert!(bench.ui().dirty());
     bench.press("s", true);
     assert!(!bench.ui().dirty());
 
@@ -343,31 +419,59 @@ fn typing_at_inserts_a_mention_that_follows_renames() {
     };
     assert!(text(&bench).ends_with("常与艾琳交涉。"), "{}", text(&bench));
 
-    bench.click("角色");
-    bench.click("艾琳");
-    bench.assert_sees("被引用 1");
-    bench.fill("姓名", "艾琳娜");
-    bench.click("保存");
+    bench.open("角色", "艾琳");
+    bench.assert_sees("处提到艾琳");
+    bench.write("名称", "艾琳娜");
+    bench.leave();
     assert!(text(&bench).ends_with("常与艾琳娜交涉。"));
+}
+
+#[test]
+fn a_character_passage_mentions_and_opens_an_object() {
+    let mut bench = Bench::sample();
+    bench.open("角色", "罗恩");
+    bench.write("目标", "@北方");
+    bench.press("Enter", false);
+    bench.leave();
+    let stored = bench.stored();
+    let ron = stored.characters.iter().find(|item| item.name == "罗恩");
+    let ron = ron.unwrap();
+    assert_eq!(entry_rich_text_to_plain_text(&ron.goals), "北方城墙");
+    assert!(stored
+        .references
+        .iter()
+        .any(|item| { item.source.entity_id == ron.id && item.target.entity_type == "entry" }));
+    // 没在写的时候，点引用直接打开对象。
+    bench.focus("目标");
+    assert_eq!(bench.ui().editing_title(), "北方城墙");
+}
+
+#[test]
+fn a_mention_without_a_match_creates_the_object() {
+    let mut bench = Bench::sample();
+    bench.open("角色", "罗恩");
+    bench.write("目标", "找到@沉船湾");
+    bench.press("Enter", false);
+    bench.leave();
+    let stored = bench.stored();
+    let bay = stored.entries.iter().find(|item| item.title == "沉船湾");
+    let bay = bay.expect("应新建词条");
+    assert_eq!(bay.status, "draft");
+    assert!(stored
+        .references
+        .iter()
+        .any(|item| item.target.entity_id == bay.id));
 }
 
 #[test]
 fn clicking_a_candidate_inserts_it_and_keeps_typing_in_the_body() {
     let mut bench = Bench::sample();
-    bench.click("月光金属");
+    bench.open("物品", "月光金属");
     assert!(!bench.ui().dirty());
     bench.focus("正文");
     bench.press("End", true);
     bench.type_text("@罗");
-    // type_text 不含松开按键，真实键盘有，菜单靠它滚进视野。
-    bench.press("Shift", false);
-    let label = bench
-        .nodes()
-        .into_iter()
-        .filter_map(|node| node.label)
-        .find(|label| label.starts_with("罗恩") && label.contains("角色"))
-        .unwrap();
-    bench.click(&label);
+    bench.click("罗恩");
     bench.type_text("知情。");
     let body = bench.ui().forms.get_untracked().entry.body;
     assert_eq!(body.objects().len(), 2);
@@ -377,7 +481,7 @@ fn clicking_a_candidate_inserts_it_and_keeps_typing_in_the_body() {
 #[test]
 fn escape_closes_the_mention_menu_and_keeps_the_text() {
     let mut bench = Bench::sample();
-    bench.click("银港商会");
+    bench.open("组织", "银港商会");
     bench.focus("正文");
     bench.press("End", true);
     bench.type_text("@艾");
@@ -405,40 +509,35 @@ fn choosing_an_object_for_a_field_links_it_until_the_text_changes() {
             .find(|link| link.field == "faction" && link.source.entity_id == item.id);
         (item.faction, link.is_some())
     };
-    bench.click("角色");
-    bench.click("罗恩");
-    bench.fill("阵营", "银港");
-    let candidate = bench
-        .nodes()
-        .into_iter()
-        .filter_map(|node| node.label)
-        .find(|label| label.starts_with("银港商会") && label.contains("词条"))
-        .unwrap();
-    bench.click(&candidate);
-    bench.click("保存");
+    bench.open("角色", "罗恩");
+    bench.menu("属性");
+    bench.write("阵营", "银港");
+    bench.click("银港商会");
+    bench.leave();
     assert_eq!(faction(&bench, "罗恩"), ("银港商会".into(), true));
 
     bench.click("打开 银港商会");
-    bench.assert_sees("被引用 2");
-    bench.fill("标题", "银港总商会");
-    bench.click("保存");
+    bench.assert_sees("另有 1 处提到银港商会");
+    bench.write("名称", "银港总商会");
+    bench.leave();
     assert_eq!(faction(&bench, "罗恩"), ("银港总商会".into(), true));
 
-    bench.click("罗恩");
-    bench.fill("阵营", "独行");
-    bench.click("保存");
+    bench.open("角色", "罗恩");
+    bench.menu("属性");
+    bench.write("阵营", "独行");
+    bench.leave();
     assert_eq!(faction(&bench, "罗恩"), ("独行".into(), false));
 }
 
 #[test]
 fn audit_turns_matching_text_into_a_link() {
     let mut bench = Bench::sample();
-    bench.click("角色");
-    bench.click("罗恩");
-    bench.fill("阵营", "银港商会");
-    bench.click("保存");
+    bench.open("角色", "罗恩");
+    bench.menu("属性");
+    bench.write("阵营", "银港商会");
+    bench.leave();
     let links = bench.stored().references.len();
-    bench.click("审计");
+    bench.click("检查");
     bench.assert_sees("阵营可以改为引用");
     bench.click("改为引用");
     assert_eq!(bench.stored().references.len(), links + 1);
@@ -450,24 +549,23 @@ fn history_shows_what_changed_and_restores_it() {
     let mut bench = Bench::sample();
     bench.click("角色");
     bench.click("罗恩");
-    bench.click("更多操作");
     bench.click("修改历史");
     bench.assert_sees("还没有修改过。保存修改后，之前的内容会留在这里。");
     let original = bench.ui().forms.get_untracked().character.motivations;
 
-    bench.fill("动机", "弥补过错");
-    bench.click("保存");
+    bench.write("动机", "弥补过错");
+    bench.leave();
     bench.assert_sees("改了动机");
     bench.click("最初的内容");
-    bench.assert_sees(&original);
+    bench.assert_sees(original.text());
 
-    // 恢复会替换正在编辑的内容，未保存时先询问。
-    bench.fill("目标", "没保存");
+    // 恢复之前先保存正在写的内容，因此随时能找回来。
+    bench.write("目标", "刚写的目标");
     bench.click("恢复到这一版");
-    bench.click("放弃修改");
     let form = bench.ui().forms.get_untracked().character;
-    assert_eq!(form.motivations, original);
-    assert_ne!(form.goals, "没保存");
+    assert_eq!(form.motivations.text(), original.text());
+    assert_ne!(form.goals.text(), "刚写的目标");
+    bench.assert_sees("改了动机、目标");
     bench.assert_sees("恢复了旧版本");
     assert!(!bench.ui().dirty());
 }
@@ -478,8 +576,8 @@ fn a_daily_backup_restores_every_project() {
     let mut bench = Bench::sample();
     bench.click("角色");
     bench.click("罗恩");
-    bench.fill("姓名", "改坏了");
-    bench.click("保存");
+    bench.write("名称", "改坏了");
+    bench.leave();
     bench.click("设置");
     bench.click("数据");
     bench.click("恢复");
@@ -497,12 +595,11 @@ fn deleting_a_trait_record_asks_first() {
     let mut bench = Bench::sample();
     bench.click("角色");
     bench.click("艾琳");
-    bench.click("成长");
     let records = bench.stored().growth.records.len();
-    bench.click("删除成长记录");
+    bench.click("删除「责任感 +0.3」");
     bench.click("取消");
     assert_eq!(bench.stored().growth.records.len(), records);
-    bench.click("删除成长记录");
+    bench.click("删除「责任感 +0.3」");
     bench.click("删除");
     assert_eq!(bench.stored().growth.records.len(), records - 1);
 }

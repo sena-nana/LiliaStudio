@@ -7,7 +7,6 @@ use ameya_core::{
         axiom::{Axiom, AxiomDraft},
         character::{Character, CharacterDraft},
         entry::{Entry, EntryDraft},
-        entry_rich_text::{entry_rich_text_to_plain_text, normalize_entry_rich_text},
         event::{Event, EventDraft, EventParticipant, EventParticipantDraft},
         object_ref::FieldLink,
         relation::{EntityRef, Relation, RelationDraft},
@@ -16,7 +15,10 @@ use ameya_core::{
 use nana_ui::runtime::rich::RichText;
 use nana_ui::runtime::view::Store;
 
-use crate::rich_convert::{rich_to_tiptap, tiptap_to_rich};
+use crate::{
+    rich_convert::{rich_to_stored, tiptap_to_rich},
+    ui::Kind,
+};
 
 pub const DEFAULT_ENTRY_TYPE: &str = "设定";
 pub const ENTRY_STATUSES: [(&str, &str); 2] = [(DEFAULT_ENTRY_STATUS, "草稿"), ("ready", "定稿")];
@@ -39,8 +41,8 @@ impl Forms {
                 entry_type: DEFAULT_ENTRY_TYPE.into(),
                 status: DEFAULT_ENTRY_STATUS.into(),
                 tags: String::new(),
-                summary: String::new(),
-                body: RichText::new(""),
+                summary: RichText::default(),
+                body: RichText::default(),
             },
             character: CharacterForm::default(),
             event: EventForm {
@@ -54,6 +56,59 @@ impl Forms {
             },
         }
     }
+
+    /// 一类对象的正文段落，按阅读顺序，附带现在的内容。
+    pub fn passages(&self, kind: Kind) -> Vec<(&'static str, &RichText)> {
+        match kind {
+            Kind::Entry => vec![("摘要", &self.entry.summary), ("正文", &self.entry.body)],
+            Kind::Character => vec![
+                ("简介", &self.character.summary),
+                ("动机", &self.character.motivations),
+                ("目标", &self.character.goals),
+                ("恐惧", &self.character.fears),
+                ("外貌", &self.character.appearance),
+            ],
+            Kind::Event => vec![
+                ("经过", &self.event.description),
+                ("结果", &self.event.outcome),
+            ],
+            Kind::Axiom => vec![("说明", &self.axiom.natural_language)],
+        }
+    }
+
+    pub fn keep_passages(&mut self, written: &Self) {
+        let written = written.clone();
+        self.entry.summary = written.entry.summary;
+        self.entry.body = written.entry.body;
+        self.character.summary = written.character.summary;
+        self.character.motivations = written.character.motivations;
+        self.character.goals = written.character.goals;
+        self.character.fears = written.character.fears;
+        self.character.appearance = written.character.appearance;
+        self.event.description = written.event.description;
+        self.event.outcome = written.event.outcome;
+        self.axiom.natural_language = written.axiom.natural_language;
+    }
+
+    /// 对象的名称；规则没有名称，用主语代替。
+    pub fn title(&self, kind: Kind) -> &str {
+        match kind {
+            Kind::Entry => &self.entry.title,
+            Kind::Character => &self.character.name,
+            Kind::Event => &self.event.title,
+            Kind::Axiom => &self.axiom.subject,
+        }
+        .trim()
+    }
+
+    pub fn set_title(&mut self, kind: Kind, title: String) {
+        *match kind {
+            Kind::Entry => &mut self.entry.title,
+            Kind::Character => &mut self.character.name,
+            Kind::Event => &mut self.event.title,
+            Kind::Axiom => &mut self.axiom.subject,
+        } = title;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Store)]
@@ -62,7 +117,7 @@ pub struct EntryForm {
     pub entry_type: String,
     pub status: String,
     pub tags: String,
-    pub summary: String,
+    pub summary: RichText,
     pub body: RichText,
 }
 
@@ -73,29 +128,18 @@ impl EntryForm {
             entry_type: entry.entry_type.clone(),
             status: entry.status.clone(),
             tags: join_list(&entry.tags),
-            summary: entry_rich_text_to_plain_text(&entry.summary),
+            summary: tiptap_to_rich(&entry.summary),
             body: tiptap_to_rich(&entry.body),
         }
     }
 
-    /// 富文本转换不保留未知节点，所以没有改动的正文和摘要保留原文。
     pub fn draft(&self, project_id: &str, original: Option<&Entry>) -> EntryDraft {
-        let loaded = original.map(Self::load);
-        let kept = |unchanged: fn(&Self, &Self) -> bool, stored: fn(&Entry) -> &String| {
-            loaded
-                .as_ref()
-                .filter(|loaded| unchanged(self, loaded))
-                .and(original)
-                .map(|entry| stored(entry).clone())
-        };
         EntryDraft {
             project_id: project_id.into(),
             entry_type: or_default(&self.entry_type, DEFAULT_ENTRY_TYPE),
             title: self.title.clone(),
-            summary: kept(|a, b| a.summary == b.summary, |entry| &entry.summary)
-                .unwrap_or_else(|| normalize_entry_rich_text(&self.summary)),
-            body: kept(|a, b| a.body == b.body, |entry| &entry.body)
-                .unwrap_or_else(|| rich_to_tiptap(&self.body)),
+            summary: document(&self.summary, original.map(|entry| &entry.summary)),
+            body: document(&self.body, original.map(|entry| &entry.body)),
             tags: split_list(&self.tags),
             status: or_default(&self.status, DEFAULT_ENTRY_STATUS),
         }
@@ -109,11 +153,11 @@ pub struct CharacterForm {
     pub faction: String,
     pub links: Vec<FieldLink>,
     pub tags: String,
-    pub summary: String,
-    pub appearance: String,
-    pub goals: String,
-    pub motivations: String,
-    pub fears: String,
+    pub summary: RichText,
+    pub appearance: RichText,
+    pub goals: RichText,
+    pub motivations: RichText,
+    pub fears: RichText,
 }
 
 impl CharacterForm {
@@ -124,24 +168,24 @@ impl CharacterForm {
             aliases: join_list(&character.aliases),
             faction: character.faction.clone(),
             tags: join_list(&character.tags),
-            summary: character.summary.clone(),
-            appearance: character.appearance.clone(),
-            goals: character.goals.clone(),
-            motivations: character.motivations.clone(),
-            fears: character.fears.clone(),
+            summary: tiptap_to_rich(&character.summary),
+            appearance: tiptap_to_rich(&character.appearance),
+            goals: tiptap_to_rich(&character.goals),
+            motivations: tiptap_to_rich(&character.motivations),
+            fears: tiptap_to_rich(&character.fears),
         }
     }
 
-    pub fn draft(&self, project_id: &str) -> CharacterDraft {
+    pub fn draft(&self, project_id: &str, original: Option<&Character>) -> CharacterDraft {
         CharacterDraft {
             project_id: project_id.into(),
             name: self.name.clone(),
             aliases: split_list(&self.aliases),
-            summary: self.summary.clone(),
-            appearance: self.appearance.clone(),
-            goals: self.goals.clone(),
-            motivations: self.motivations.clone(),
-            fears: self.fears.clone(),
+            summary: document(&self.summary, original.map(|item| &item.summary)),
+            appearance: document(&self.appearance, original.map(|item| &item.appearance)),
+            goals: document(&self.goals, original.map(|item| &item.goals)),
+            motivations: document(&self.motivations, original.map(|item| &item.motivations)),
+            fears: document(&self.fears, original.map(|item| &item.fears)),
             faction: self.faction.trim().into(),
             tags: split_list(&self.tags),
         }
@@ -159,8 +203,8 @@ pub struct EventForm {
     pub links: Vec<FieldLink>,
     pub importance: f64,
     pub tags: String,
-    pub description: String,
-    pub outcome: String,
+    pub description: RichText,
+    pub outcome: RichText,
     pub participants: Vec<ParticipantForm>,
 }
 
@@ -182,8 +226,8 @@ impl EventForm {
             location: event.location.clone(),
             importance: event.importance as f64,
             tags: join_list(&event.tags),
-            description: event.description.clone(),
-            outcome: event.outcome.clone(),
+            description: tiptap_to_rich(&event.description),
+            outcome: tiptap_to_rich(&event.outcome),
             participants: participants
                 .iter()
                 .filter(|participant| participant.event_id == event.id)
@@ -198,18 +242,22 @@ impl EventForm {
         }
     }
 
-    pub fn draft(&self, project_id: &str) -> (EventDraft, Vec<EventParticipantDraft>) {
+    pub fn draft(
+        &self,
+        project_id: &str,
+        original: Option<&Event>,
+    ) -> (EventDraft, Vec<EventParticipantDraft>) {
         let draft = EventDraft {
             project_id: project_id.into(),
             title: self.title.clone(),
-            description: self.description.clone(),
+            description: document(&self.description, original.map(|item| &item.description)),
             time_label: self.time_label.trim().into(),
             sort_key: self.sort_key.round() as i64,
             start_label: self.start_label.trim().into(),
             end_label: self.end_label.trim().into(),
             location: self.location.trim().into(),
             importance: self.importance.round().clamp(1.0, 5.0) as i64,
-            outcome: self.outcome.clone(),
+            outcome: document(&self.outcome, original.map(|item| &item.outcome)),
             tags: split_list(&self.tags),
         };
         let participants = self
@@ -234,7 +282,7 @@ pub struct AxiomForm {
     pub scope_location: String,
     pub links: Vec<FieldLink>,
     pub certainty: f64,
-    pub natural_language: String,
+    pub natural_language: RichText,
     pub tags: String,
 }
 
@@ -248,7 +296,7 @@ impl AxiomForm {
             scope_time: axiom.scope_time.clone(),
             scope_location: axiom.scope_location.clone(),
             certainty: axiom.certainty,
-            natural_language: axiom.natural_language.clone(),
+            natural_language: tiptap_to_rich(&axiom.natural_language),
             tags: join_list(&axiom.tags),
         }
     }
@@ -264,7 +312,10 @@ impl AxiomForm {
             certainty: self.certainty.clamp(0.0, 1.0),
             source_entity_type: original.and_then(|axiom| axiom.source_entity_type.clone()),
             source_entity_id: original.and_then(|axiom| axiom.source_entity_id.clone()),
-            natural_language: self.natural_language.clone(),
+            natural_language: document(
+                &self.natural_language,
+                original.map(|item| &item.natural_language),
+            ),
             tags: split_list(&self.tags),
         }
     }
@@ -436,6 +487,14 @@ impl ProviderForm {
     }
 }
 
+/// 富文本转换不保留未知节点，所以没有改动的内容保留原文。
+fn document(value: &RichText, original: Option<&String>) -> String {
+    match original {
+        Some(original) if tiptap_to_rich(original) == *value => original.clone(),
+        _ => rich_to_stored(value),
+    }
+}
+
 fn or_default(value: &str, default: &str) -> String {
     let value = value.trim();
     if value.is_empty() { default } else { value }.into()
@@ -486,7 +545,7 @@ mod tests {
         assert_eq!(draft.body, body);
         assert_eq!(draft.summary, "旧摘要");
         form.body = RichText::new("重写");
-        assert!(form.draft("p1", Some(&original)).body.contains("重写"));
+        assert_eq!(form.draft("p1", Some(&original)).body, "重写");
     }
 
     #[test]

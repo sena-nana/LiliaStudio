@@ -114,7 +114,7 @@ impl Bench {
         studio
             .save_preferences(&Preferences {
                 theme,
-                last_project_id: None,
+                ..Preferences::default()
             })
             .unwrap();
         drop(studio);
@@ -248,6 +248,37 @@ impl Bench {
         self.settle();
     }
 
+    /// 从侧栏的一类资料里打开一个对象。
+    #[track_caller]
+    pub fn open(&mut self, shelf: &str, title: &str) {
+        self.click(shelf);
+        self.click(title);
+    }
+
+    /// 像用户一样点进一处、全选、重写，焦点留在原处。
+    #[track_caller]
+    pub fn write(&mut self, label: &str, value: &str) {
+        self.focus(label);
+        self.press("a", true);
+        self.press("Backspace", false);
+        if !value.is_empty() {
+            self.type_text(value);
+        }
+        self.press("Shift", false);
+    }
+
+    /// 点页面空白处，让焦点离开输入框。
+    pub fn leave(&mut self) {
+        self.host.click(WINDOW, (262.0, 780.0)).unwrap();
+        self.settle();
+    }
+
+    #[track_caller]
+    pub fn menu(&mut self, item: &str) {
+        self.click("更多操作");
+        self.click(item);
+    }
+
     pub fn press(&mut self, key: &str, ctrl: bool) {
         let modifiers = InputModifiers {
             control: ctrl,
@@ -274,6 +305,14 @@ impl Bench {
             std::thread::sleep(Duration::from_millis(20));
             self.settle();
         }
+    }
+
+    /// 等刚展开的表单滚进视野。
+    pub fn revealed(&mut self) {
+        self.wait("表单滚进视野", |bench| {
+            bench.ui().unseen.get_untracked().is_none()
+        });
+        self.settle();
     }
 
     pub fn screenshot(&mut self, path: &Path) {

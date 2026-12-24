@@ -6,7 +6,7 @@ use nana_ui::{
     runtime::Icons,
 };
 
-use super::{assistant, graph, growth, history, relations, scroll, section, settings, tool, Msg};
+use super::{assistant, graph, history, scroll, section, settings, tool, Msg};
 use crate::ui::{Docked, Panel, Ui};
 
 pub fn panel(ui: Ui) -> impl IntoView {
@@ -19,7 +19,7 @@ pub fn panel(ui: Ui) -> impl IntoView {
                 .css(css! { width: 100%; height: 100%; })
                 .children((
                     heading_row(
-                        section(move || name(ui, &header))
+                        section(move || name(&header))
                             .css(css! { padding: 0 theme(space-xl); }),
                         heading_tools(tool(Icons::Close, "关闭面板", Msg::ClosePanel)).inline(),
                     )
@@ -33,12 +33,8 @@ pub fn panel(ui: Ui) -> impl IntoView {
     .grow()
 }
 
-fn name(ui: Ui, docked: &Docked) -> String {
+fn name(docked: &Docked) -> String {
     match docked {
-        Docked::Object(Panel::Relations, entity) => {
-            return format!("关系 {}", relations::links(ui, entity).len())
-        }
-        Docked::Object(Panel::Growth, _) => "成长",
         Docked::Object(Panel::History, _) => "修改历史",
         Docked::Object(Panel::Assistant, _) => "助手",
         Docked::Node(_) => "对象",
@@ -51,10 +47,6 @@ fn name(ui: Ui, docked: &Docked) -> String {
 fn content(ui: Ui, docked: Docked) -> impl IntoView {
     match docked {
         Docked::Object(Panel::Assistant, entity) => assistant::beside(ui, entity).into_any(),
-        Docked::Object(Panel::Relations, entity) => {
-            sections(relations::relations(ui, entity)).into_any()
-        }
-        Docked::Object(Panel::Growth, entity) => sections(growth::growth(ui, entity)).into_any(),
         Docked::Object(Panel::History, _) => sections(history::history(ui)).into_any(),
         Docked::Node(entity) => sections(graph::node(ui, entity)).into_any(),
         Docked::Job(id) => sections(assistant::job(ui, id)).into_any(),

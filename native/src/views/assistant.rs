@@ -216,12 +216,15 @@ fn composer(ui: Ui, scoped: bool) -> impl IntoView {
     let card = raised((
         input,
         row()
-            .css(css! { gap: theme(space-xs); align-items: center; width: 100%; })
+            .css(css! { gap: theme(space-xs); align-items: flex-end; width: 100%; })
             .children((
-                about,
-                picker("提示词模板", tabler::TEMPLATE, templates, ui.template_id),
-                service,
-                column().css(css! { flex-grow: 1; }),
+                row()
+                    .css(css! { gap: theme(space-xs); align-items: center; flex-wrap: wrap; flex-grow: 1; flex-shrink: 1; flex-basis: 0; min-width: 0; })
+                    .children((
+                        about,
+                        picker("提示词模板", tabler::TEMPLATE, templates, ui.template_id),
+                        service,
+                    )),
                 widget(
                     IconButton::new(tabler::ARROW_UP, "发送")
                         .round(true)

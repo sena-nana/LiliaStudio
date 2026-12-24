@@ -12,8 +12,8 @@ use nana_ui::{
 };
 
 use super::{body, choice, muted, page_column, page_title, primary, section, Msg};
-use crate::ui::{entity_key, send, title_of, Kind, Ui};
-use ameya_core::domain::relation::EntityRef;
+use crate::ui::{entity_key, send, title_of, Kind, Shelf, Ui};
+use ameya_core::domain::{entry_rich_text::entry_rich_text_to_plain_text, relation::EntityRef};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Moment {
@@ -46,7 +46,7 @@ pub fn page(ui: Ui) -> impl IntoView {
                 empty_state("时间线上还没有事件")
                     .message(Some(Arc::from("事件按「时间线顺序」从早到晚排在这里。")))
                     .icon(tabler::TIMELINE)
-                    .action(primary("新建事件", Msg::New(Kind::Event))),
+                    .action(primary("新建事件", Msg::New(Shelf::of(Kind::Event)))),
             )
         }),
         when(
@@ -61,7 +61,7 @@ pub fn page(ui: Ui) -> impl IntoView {
                                 who,
                                 ui.timeline_who,
                             )),
-                            primary("新建事件", Msg::New(Kind::Event)),
+                            primary("新建事件", Msg::New(Shelf::of(Kind::Event))),
                         ),
                     ),
                     when(
@@ -136,7 +136,7 @@ fn moments(ui: Ui) -> Vec<Moment> {
                         .filter_map(|item| title_of(library, item))
                         .collect::<Vec<_>>()
                         .join("、"),
-                    outcome: event.outcome.clone(),
+                    outcome: entry_rich_text_to_plain_text(&event.outcome),
                 })
             })
             .collect()

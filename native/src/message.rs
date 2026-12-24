@@ -8,34 +8,37 @@ use ameya_core::{
 };
 use nana_ui::runtime::CommandPaletteEvent;
 
-use crate::ui::{Area, Kind, Panel, SettingsPage};
+use crate::ui::{Area, Panel, SettingsPage, Shelf};
 
 #[derive(Debug, Clone)]
 pub enum Msg {
     Go(Area),
-    ShowKind(Kind),
-    ToggleKind(Kind),
+    ShowShelf(Shelf),
     ToggleSidebar,
     TogglePanel(Panel),
     ClosePanel,
 
     Open(EntityRef),
-    New(Kind),
+    New(Shelf),
     Save,
+    /// 焦点离开了一个字段。
+    Written(&'static str),
+    /// 放弃没能保存的内容。
     Revert,
+    AddPassage(&'static str),
+    ToggleDetails,
     Delete,
     RestoreObject(EntityRef),
     RestoreVersion(String),
     RestoreBackup(String),
 
-    /// 用这个对象替换正文里正在输入的 `@名称`。
+    /// 用这个对象替换正在输入的 `@名称`。
     InsertMention(EntityRef),
+    CreateMention,
 
     /// 把字段里已有的文字改为引用。
     LinkFields(Vec<ObjectRef>),
 
-    /// 离开未保存的编辑时，对话框给出的选择。
-    Leave(LeaveChoice),
     Confirm(bool),
 
     SelectProject(String),
@@ -98,19 +101,12 @@ pub enum Msg {
     CloseWindow,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LeaveChoice {
-    Save,
-    Discard,
-    Stay,
-}
-
 impl Msg {
-    /// 会替换当前编辑内容的操作，有未保存修改时必须先问用户。
+    /// 会替换当前编辑内容的操作，执行前先保存。
     pub fn leaves_editor(&self) -> bool {
         matches!(
             self,
-            Self::ShowKind(_)
+            Self::ShowShelf(_)
                 | Self::Open(_)
                 | Self::New(_)
                 | Self::SelectProject(_)

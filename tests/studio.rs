@@ -534,6 +534,10 @@ fn preferences_and_archived_projects_round_trip() {
     let preferences = Preferences {
         theme: ThemePreference::Dark,
         last_project_id: Some(fixture.project_id.clone()),
+        recent: vec![EntityRef {
+            entity_type: "character".into(),
+            entity_id: "c1".into(),
+        }],
     };
     studio.save_preferences(&preferences).unwrap();
     assert_eq!(studio.preferences(), preferences);

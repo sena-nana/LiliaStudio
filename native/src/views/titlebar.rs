@@ -1,15 +1,21 @@
 //! 标题栏：中间是当前位置，右侧是当前页面自己的入口。
 
+use std::sync::Arc;
+
 use nana_ui::{
     css, icons_tabler as tabler,
     runtime::{
-        view::{action_menu_item, computed, divider, dynamic, row, widget, IntoView},
+        view::{action_menu_item, computed, divider, dynamic, each, row, widget, IntoView},
         ActionMenu, Activate, Icon, IconButton,
     },
+    ButtonKind,
 };
 
-use super::{switcher, tab, Msg};
-use crate::ui::{send, Area, AssistantTab, Kind, Panel, Selection, Ui};
+use super::{switcher, tab, untitled, Msg};
+use crate::{
+    forms::Forms,
+    ui::{send, Area, AssistantTab, Kind, Panel, Ui},
+};
 use ameya_core::domain::relation::EntityRef;
 
 pub struct Step {
@@ -42,21 +48,21 @@ pub fn path(ui: Ui) -> Vec<Step> {
         steps.push(step(area.label().into(), None));
         return steps;
     }
-    let kind = ui.kind.get();
+    let shelf = ui.shelf.get();
     if ui.selection.with(Option::is_none) {
-        steps.push(step(kind.label().into(), None));
+        steps.push(step(shelf.label().into(), None));
         return steps;
     }
-    steps.push(step(kind.label().into(), Some(Msg::ShowKind(kind))));
-    steps.push(step(object_title(ui, kind), None));
+    steps.push(step(shelf.label().into(), Some(Msg::ShowShelf(shelf))));
+    steps.push(step(path_title(ui), None));
     steps
 }
 
-/// 正在编辑的名称，还没写时用类型占位。
-pub fn object_title(ui: Ui, kind: Kind) -> String {
+/// 当前对象的名称，还没写时用类型占位。
+pub fn path_title(ui: Ui) -> String {
     let title = ui.editing_title();
     if title.trim().is_empty() {
-        format!("未命名{}", kind.label())
+        untitled(&ui.shelf.get())
     } else {
         title.trim().to_string()
     }
@@ -65,7 +71,7 @@ pub fn object_title(ui: Ui, kind: Kind) -> String {
 #[derive(Clone, PartialEq)]
 enum Tools {
     None,
-    Object(EntityRef),
+    Object(Kind, Option<EntityRef>),
     Assistant,
 }
 
@@ -74,14 +80,20 @@ pub fn tools(ui: Ui) -> impl IntoView {
         _ if ui.project_id.with(Option::is_none) => Tools::None,
         Area::Library => ui
             .selection
-            .with(|selection| selection.as_ref().and_then(Selection::entity).cloned())
-            .map_or(Tools::None, Tools::Object),
+            .with(|selection| {
+                let selection = selection.as_ref()?;
+                Some(Tools::Object(
+                    selection.kind()?,
+                    selection.entity().cloned(),
+                ))
+            })
+            .unwrap_or(Tools::None),
         Area::Assistant => Tools::Assistant,
         _ => Tools::None,
     });
     dynamic(shown, move |tools| match tools {
         Tools::None => ().into_any(),
-        Tools::Object(entity) => object_tools(ui, entity.clone()).into_any(),
+        Tools::Object(kind, entity) => object_tools(ui, *kind, entity.clone()).into_any(),
         Tools::Assistant => switcher(
             "助手模式",
             [
@@ -96,22 +108,60 @@ pub fn tools(ui: Ui) -> impl IntoView {
     })
 }
 
-fn object_tools(ui: Ui, entity: EntityRef) -> impl IntoView {
-    let growth = (Kind::of(&entity) == Some(Kind::Character))
-        .then(|| toggle(ui, Panel::Growth, tabler::TRENDING_UP, "成长"));
+fn object_tools(ui: Ui, kind: Kind, entity: Option<EntityRef>) -> impl IntoView {
+    let docks = entity.is_some().then(|| {
+        (
+            toggle(ui, Panel::History, tabler::HISTORY, "修改历史"),
+            toggle(ui, Panel::Assistant, tabler::SPARKLES, "问助手"),
+        )
+    });
+    let missing = computed(move || {
+        ui.passages.with(|shown| {
+            Forms::blank(0)
+                .passages(kind)
+                .into_iter()
+                .map(|(name, _)| name)
+                .filter(|name| !shown.contains(name))
+                .collect::<Vec<_>>()
+        })
+    });
+    let about = entity.map(|entity| {
+        let change = (kind == Kind::Character)
+            .then(|| action_menu_item("记录变化").on_cx(send::<_, Activate>(Msg::EditTrait(true))));
+        (
+            action_menu_item("添加关系").on_cx(send::<_, Activate>(Msg::EditRelation(None))),
+            change,
+            divider(),
+            action_menu_item("在图谱中查看").on_cx(send::<_, Activate>(Msg::ShowInGraph(entity))),
+            action_menu_item("删除").on_cx(send::<_, Activate>(Msg::Delete)),
+        )
+    });
     row()
         .css(css! { gap: theme(space-xxs); align-items: center; })
         .children((
-            toggle(ui, Panel::Relations, tabler::AFFILIATE, "关系"),
-            growth,
-            toggle(ui, Panel::Assistant, tabler::SPARKLES, "问助手"),
-            widget(ActionMenu::new().trigger_icon(tabler::DOTS, "更多操作")).children((
-                action_menu_item("修改历史")
-                    .on_cx(send::<_, Activate>(Msg::TogglePanel(Panel::History))),
-                action_menu_item("在图谱中查看")
-                    .on_cx(send::<_, Activate>(Msg::ShowInGraph(entity))),
-                divider(),
-                action_menu_item("删除").on_cx(send::<_, Activate>(Msg::Delete)),
+            docks,
+            widget(
+                ActionMenu::new()
+                    .trigger_icon(tabler::DOTS, "更多操作")
+                    .trigger_kind(ButtonKind::Ghost),
+            )
+            .children((
+                action_menu_item("属性")
+                    .active(ui.details_open)
+                    .on_cx(send::<_, Activate>(Msg::ToggleDetails)),
+                each(
+                    missing,
+                    |name| *name,
+                    |name| {
+                        action_menu_item(Arc::<str>::from(format!("添加{name}"))).on_cx(send::<
+                            _,
+                            Activate,
+                        >(
+                            Msg::AddPassage(name),
+                        ))
+                    },
+                ),
+                about,
             )),
         ))
 }

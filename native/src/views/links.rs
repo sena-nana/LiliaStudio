@@ -14,7 +14,7 @@ use nana_ui::{
     },
 };
 
-use super::{list_row, property, tool, Msg};
+use super::{list_row, object::writing, property, tool, Msg};
 use crate::ui::{matching, title_of, Ui};
 
 const ROWS: usize = 3;
@@ -36,9 +36,16 @@ pub fn property_link(
                 .map(|link| link.target.clone())
         })
     });
+    let writing_here = move || {
+        ui.writing.with(|writing| {
+            writing
+                .as_ref()
+                .is_some_and(|writing| writing.field == label)
+        })
+    };
     let found = computed(move || {
         let query = value.get().trim().to_lowercase();
-        if query.is_empty() || !typed.get() || !ui.dirty() || target.with(Option::is_some) {
+        if query.is_empty() || !typed.get() || !writing_here() || target.with(Option::is_some) {
             return Vec::new();
         }
         let mut found = matching(ui, &query);
@@ -70,30 +77,32 @@ pub fn property_link(
     };
     property(
         label,
-        column()
-            .css(css! { width: 100%; gap: theme(space-xxs); })
-            .children((
-                row()
-                    .css(css! { width: 100%; gap: theme(space-xs); align-items: center; })
-                    .children((
-                        column()
-                            .css(css! { flex-grow: 1; flex-basis: 0; min-width: 0; })
-                            .children(input),
-                        each(
-                            computed(move || target.get().into_iter().collect::<Vec<_>>()),
-                            Clone::clone,
-                            open,
-                        ),
-                    )),
-                when(
-                    move || !found.with(Vec::is_empty),
-                    move || {
-                        column()
-                            .css(css! { width: 100%; gap: theme(space-xxs); })
-                            .children(each(found, Clone::clone, move |row| {
-                                let (entity, title) = (row.entity, row.title.clone());
-                                list_row(row.title).note(row.kind.label()).on(
-                                    move |_: &Activate| {
+        writing(
+            ui,
+            label,
+            column()
+                .css(css! { width: 100%; gap: theme(space-xxs); })
+                .children((
+                    row()
+                        .css(css! { width: 100%; gap: theme(space-xs); align-items: center; })
+                        .children((
+                            column()
+                                .css(css! { flex-grow: 1; flex-basis: 0; min-width: 0; })
+                                .children(input),
+                            each(
+                                computed(move || target.get().into_iter().collect::<Vec<_>>()),
+                                Clone::clone,
+                                open,
+                            ),
+                        )),
+                    when(
+                        move || !found.with(Vec::is_empty),
+                        move || {
+                            column()
+                                .css(css! { width: 100%; gap: theme(space-xxs); })
+                                .children(each(found, Clone::clone, move |row| {
+                                    let (entity, title) = (row.entity, row.title.clone());
+                                    list_row(row.title).on(move |_: &Activate| {
                                         value.set(title.clone());
                                         links.update(|links| {
                                             links.push(FieldLink {
@@ -101,11 +110,11 @@ pub fn property_link(
                                                 target: entity.clone(),
                                             });
                                         });
-                                    },
-                                )
-                            }))
-                    },
-                ),
-            )),
+                                    })
+                                }))
+                        },
+                    ),
+                )),
+        ),
     )
 }

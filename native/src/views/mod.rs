@@ -3,12 +3,13 @@
 mod assistant;
 mod audit;
 mod dialogs;
+mod experience;
 mod graph;
-mod growth;
 mod history;
 mod library;
 mod links;
 pub mod mentions;
+mod object;
 mod panel;
 mod relations;
 mod settings;
@@ -20,9 +21,10 @@ use std::sync::Arc;
 
 use ameya_core::services::library::LibraryProjectSnapshot;
 use nana_ui::{
-    core::ControlSize,
+    core::{ControlSize, LineHeightSpec},
     css,
     runtime::{
+        rich::{RichSpanStyle, RichText},
         view::{
             action_menu_item, breadcrumb, button, capsule_bar, column, computed, dynamic, each,
             empty_state, entity_ref, group_block, heading_row, heading_tools, row, select,
@@ -40,11 +42,11 @@ use nana_ui::{
     ButtonKind, CardKind, RegionId, RegionRole, RegionState, WorkspaceLayout,
 };
 
-pub use titlebar::path;
+pub use titlebar::{path, path_title};
 
 use crate::{
     message::Msg,
-    ui::{entity_key, objects, send, Area, Kind, Ui},
+    ui::{entity_key, objects, send, Area, Kind, Shelf, Ui},
 };
 
 /// 右侧停靠面板的宽度：默认、最窄、最宽。
@@ -160,7 +162,7 @@ fn welcome() -> AnyView {
     centered(
         empty_state("从一个项目开始")
             .message(Some(Arc::from(
-                "项目保存在本机。可以新建空项目，或先用示例项目了解资料、图谱和审计如何配合。",
+                "项目保存在本机。可以新建空项目，或先用示例项目了解资料、图谱和检查如何配合。",
             )))
             .icon(Icons::Workspace)
             .action(row().css(css! { gap: theme(space-sm); }).children((
@@ -181,6 +183,11 @@ pub fn command_palette(items: Vec<CommandPaletteItem>) -> impl IntoView {
     .on_cx(|_, event: &CommandPaletteEvent, cx| {
         cx.dispatch_program_all(Msg::Palette(event.clone()));
     })
+}
+
+/// 还没写名称时的占位。
+pub fn untitled(shelf: &Shelf) -> String {
+    format!("未命名{}", shelf.label())
 }
 
 // ---- 按钮与文字 ----
@@ -250,6 +257,101 @@ fn muted(value: impl IntoProp<String>) -> El<Text> {
 
 fn body(value: impl IntoProp<String>) -> El<Text> {
     typed(value, TypeRole::Body, SemanticColorRole::Text)
+}
+
+/// 粗体的条目名称。
+fn strong(value: impl IntoProp<String>) -> El<Text> {
+    widget(
+        Text::new("")
+            .role(TypeRole::Heading)
+            .weight(TextWeight::Semibold)
+            .color(SemanticColorRole::Text),
+    )
+    .value(value)
+}
+
+// ---- 阅读 ----
+
+const READING_LINE: f32 = 1.9;
+const TITLE_LINE: f32 = 1.3;
+
+/// 正文的字号和行高。
+fn reading_style() -> NodeStyle {
+    let mut style = NodeStyle::default();
+    style.set_type_role(Some(TypeRole::Heading));
+    style.set_foreground(Some(SemanticColorRole::Text));
+    let layout = style.layout_mut();
+    layout.width = Some(LengthSpec::Fill);
+    layout.line_height = Some(LineHeightSpec::Relative(READING_LINE));
+    style
+}
+
+/// 阅读用的窄栏，行长不超过 680。文字比栏缩进一级，悬停底色和输入边框落在缩进里。
+fn reading_column(content: impl IntoView) -> El<ScrollView, impl IntoView> {
+    scroll(
+        column()
+            .css(css! { width: 100%; align-items: center; padding: theme(space-page); })
+            .children(
+                column()
+                    .css(css! { width: 100%; max-width: 680px; gap: theme(space-xxs); padding: theme(space-page) 0; })
+                    .children(content),
+            ),
+    )
+}
+
+fn reading_title(name: impl IntoProp<String>, tools: impl IntoView) -> impl IntoView {
+    heading_row(
+        title(name),
+        heading_tools(tools)
+            .inline()
+            .css(css! { gap: theme(space-sm); align-items: center; }),
+    )
+    .css(css! { width: 100%; padding: 0 theme(space-xxxl) theme(space-xl) theme(space-xxxl); })
+}
+
+/// 档案里的一节：小标题和正文同字号，靠字重区分。
+fn reading_section(
+    name: &'static str,
+    tools: impl IntoView,
+    content: impl IntoView,
+) -> impl IntoView {
+    column()
+        .css(css! { width: 100%; padding: theme(space-page) 0 0 0; })
+        .children((
+            heading_row(strong(name), heading_tools(tools))
+                .css(css! { width: 100%; padding: 0 theme(space-xxxl) theme(space-xs) theme(space-xxxl); }),
+            content,
+        ))
+}
+
+/// 一行一件事，整行可点。
+fn line(
+    name: String,
+    content: RichText,
+    tools: impl IntoView,
+    message: Msg,
+) -> El<ListItem, impl IntoView> {
+    widget(
+        ListItem::new("")
+            .accessible_name(name)
+            .auto_height(true)
+            .tools_rest(RowToolsRest::Reserve),
+    )
+    .css(css! { padding: theme(space-xxs) theme(space-xxxl); border-radius: theme(radius-md); })
+    .tools(row().css(css! { gap: theme(space-xxs); }).children(tools))
+    .on_cx(send::<_, Activate>(message))
+    .children(widget(
+        Text::new("").content(content).style(reading_style()),
+    ))
+}
+
+/// 文字里提到的名称加下划线。
+fn linked(text: &str, name: &str) -> RichText {
+    let mut rich = RichText::new(text);
+    if let Some(at) = text.find(name).filter(|_| !name.is_empty()) {
+        rich.set_span(at..at + name.len(), RichSpanStyle::new().underline());
+    }
+    rich
 }
 
 // ---- 版式 ----
@@ -382,15 +484,17 @@ fn dock(content: impl IntoView) -> impl IntoView {
 }
 
 /// 就地展开的小表单，与它所属的列表同宽。
-fn form_block(content: impl IntoView) -> impl IntoView {
+fn form_block(ui: Ui, content: impl IntoView) -> impl IntoView {
+    ui.unseen.set(Some(ui.open_form));
     widget(
         Stack::column(0.0)
             .width(LengthSpec::Fill)
             .surface(SemanticColorRole::Subtle)
             .radius(RadiusTier::Md)
             .gap_step(SpacingStep::Xl)
-            .padding_step(SpacingStep::Xl, SpacingStep::Xl),
+            .padding_step(SpacingStep::Xxxl, SpacingStep::Xxxl),
     )
+    .node_ref(ui.open_form)
     .children(content)
 }
 

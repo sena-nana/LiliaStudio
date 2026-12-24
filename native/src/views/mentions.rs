@@ -1,29 +1,31 @@
-//! 正文编辑器和 `@` 引用：输入 `@` 后在正文框底部列出对象，
+//! 正文段落和 `@` 引用：输入 `@` 后在段落下方列出对象，
 //! 选中的对象由 `app.rs` 插入，这里只维护正在输入的引用。
 
 use std::collections::HashSet;
 
-use ameya_core::domain::{object_ref::MENTION_FIELD, relation::EntityRef};
+use ameya_core::domain::relation::EntityRef;
 use nana_ui::{
     code_editor::{RichTextEditor, RichTextEditorEvent},
     css,
+    platform::KeyInput,
     runtime::{
-        rich::OBJECT_REPLACEMENT,
+        rich::{RichText, OBJECT_REPLACEMENT},
         view::{
-            column, computed, each, on_mount, theme_signal, when, widget, IntoView, NodeRef,
-            StorePath,
+            column, computed, each, node_ref, on_mount, row, signal, theme_signal, when, widget,
+            AnyView, Computed, IntoView, StorePath,
         },
-        Activate, Card, Entity,
+        Activate, AppContext, Entity, LengthSpec, SemanticColorRole, StableNodeId, Stack, Text,
     },
-    theme::RadiusTier,
-    CardKind, CompiledTheme,
+    theme::{ElevationRole, RadiusTier},
+    CompiledTheme, HAIRLINE,
 };
 
-use super::{captioned, list_row, muted, Msg};
+use super::{experience, list_row, muted, object::writing, relations, Msg};
 use crate::{
-    forms::{EntryFormStoreFields, FormsStoreFields},
-    rich_convert::{end_headings_at_line_breaks, tint_mentions, untint_mentions},
-    ui::{entity_key, matching, send, title_of, Ui},
+    rich_convert::{
+        end_headings_at_line_breaks, mentioned, tint_mentions, untint_mentions, MentionColors,
+    },
+    ui::{entity_key, matching, send, title_of, EditorKey, Ui},
 };
 
 const MENU_ROWS: usize = 5;
@@ -34,6 +36,8 @@ const QUERY_CHARS: usize = 20;
 pub struct Mention {
     pub start: usize,
     pub end: usize,
+    /// 原样保留大小写，新建对象时用作名称。
+    pub typed: String,
     pub query: String,
     pub selected: usize,
     pub dismissed: bool,
@@ -52,6 +56,7 @@ impl Mention {
         (!broken && !inside_word).then(|| Self {
             start,
             end,
+            typed: query.into(),
             query: query.to_lowercase(),
             selected: 0,
             dismissed: false,
@@ -59,89 +64,200 @@ impl Mention {
     }
 }
 
-pub fn candidates(ui: Ui) -> Vec<(EntityRef, String, &'static str)> {
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Candidate {
+    Object(EntityRef, String),
+    New(String),
+}
+
+pub fn candidates(ui: Ui) -> Vec<Candidate> {
     let Some(mention) = ui.mention.get().filter(|mention| !mention.dismissed) else {
         return Vec::new();
     };
-    matching(ui, &mention.query)
+    let found = matching(ui, &mention.query);
+    // 没有同名对象时，最后一行用这段文字新建。
+    let fresh = !mention.typed.is_empty() && found.iter().all(|row| row.title != mention.typed);
+    let mut rows: Vec<_> = found
         .into_iter()
         .take(MENU_ROWS)
-        .map(|row| (row.entity, row.title, row.kind.label()))
-        .collect()
+        .map(|row| Candidate::Object(row.entity, row.title))
+        .collect();
+    if fresh {
+        rows.push(Candidate::New(mention.typed));
+    }
+    rows
 }
 
-pub fn ink(theme: &CompiledTheme) -> [f32; 4] {
-    let color = theme.palette().accent_on_soft;
-    [color.r, color.g, color.b, color.a]
+/// 键盘选中的对象，选中的是“新建”时为空。
+pub fn chosen(ui: Ui) -> Option<EntityRef> {
+    let selected = ui
+        .mention
+        .with_untracked(|mention| mention.as_ref().map_or(0, |item| item.selected));
+    match candidates(ui).into_iter().nth(selected)? {
+        Candidate::Object(entity, _) => Some(entity),
+        Candidate::New(_) => None,
+    }
 }
 
-pub fn body(ui: Ui) -> impl IntoView {
-    let content = ui.forms.entry().body();
+pub fn colors(theme: &CompiledTheme) -> MentionColors {
+    let palette = theme.palette();
+    MentionColors {
+        text: palette.text.as_rgba_array(),
+        fill: palette.subtle.as_rgba_array(),
+    }
+}
+
+/// 记下输入框的位置；刚添加的段落出现后直接开始写。
+pub fn register(ui: Ui, field: &'static str, id: StableNodeId, cx: &mut AppContext) {
+    ui.fields.update(|fields| {
+        fields.retain(|(name, _)| *name != field);
+        fields.push((field, id));
+    });
+    if ui.focus_next.get_untracked() == Some(field) {
+        ui.focus_next.set(None);
+        if let Some(document) = cx.world().document_of(id) {
+            let _ = cx.focus_node(document, id);
+        }
+    }
+}
+
+/// 正文的一段。平时只有文字，点进来才出现边框和字段名。
+pub fn passage(ui: Ui, name: &'static str, content: impl StorePath<Value = RichText>) -> AnyView {
     let theme = theme_signal();
-    ui.mention.set(None);
-    let initial = content.get_untracked();
-    let node: NodeRef = ui.body_editor;
+    let node = node_ref();
+    let here = computed(move || {
+        ui.writing.with(|writing| {
+            writing
+                .as_ref()
+                .is_some_and(|writing| writing.field == name)
+        })
+    });
     on_mount(move |cx| {
         let Some(id) = node.get_untracked() else {
             return;
         };
         let entity = Entity::<RichTextEditor>::from_stable_id(id);
         let _ = cx.on_key(entity, move |key| {
-            key.is_pressed() && menu_key(ui, key.logical.0.as_ref())
+            here.get() && key.is_pressed() && menu_key(ui, key)
         });
+        register(ui, name, id, cx);
     });
     let editor = widget(
-        RichTextEditor::new(initial)
-            .accessible_name("正文")
-            .style(super::filled()),
+        RichTextEditor::new("")
+            .accessible_name(name)
+            .style(super::reading_style()),
     )
     .node_ref(node)
     .bind(move |view| {
-        let ink = theme.with(|theme| ink(theme));
-        view.value = tint_mentions(&view.value, ink);
-    })
-    .on_cx(move |view, event: &RichTextEditorEvent, _| {
-        if let RichTextEditorEvent::Changed(_) = event {
-            end_headings_at_line_breaks(&mut view.value);
-            content.set(untint_mentions(&view.value));
+        let colors = theme.with(|theme| colors(theme));
+        let value = tint_mentions(&content.get(), colors);
+        if view.value != value {
+            view.value = value;
         }
+    })
+    .on_cx(move |view, event: &RichTextEditorEvent, cx| {
+        match event {
+            RichTextEditorEvent::Changed(_) => {
+                end_headings_at_line_breaks(&mut view.value);
+                content.set(untint_mentions(&view.value));
+            }
+            RichTextEditorEvent::ObjectActivated { id, .. } if !here.get() || ui.entering.get() => {
+                if let Some(target) = mentioned(*id) {
+                    cx.dispatch_program_all(Msg::Open(target));
+                }
+            }
+            _ => {}
+        }
+        ui.mention_editor.set(node.get_untracked());
         track(ui, Mention::at(view.value.text(), view.selection()));
     });
-    let options = computed(move || candidates(ui));
+    let options = computed(move || {
+        if here.get() {
+            candidates(ui)
+        } else {
+            Vec::new()
+        }
+    });
+    let empty = move || !here.get() && content.with(RichText::is_empty);
+    writing(
+        ui,
+        name,
+        widget(
+            Stack::column(0.0)
+                .width(LengthSpec::Fill)
+                .radius(RadiusTier::Md),
+        )
+        .css(css! { position: relative; padding: theme(space-md) theme(space-xxxl); })
+        .bind(move |stack| {
+            let color = if here.get() {
+                SemanticColorRole::BorderStrong
+            } else {
+                SemanticColorRole::Background
+            };
+            *stack = stack.clone().border(color, HAIRLINE);
+        })
+        .children((
+            editor,
+            when(empty, move || placeholder(name)),
+            when(move || here.get(), move || legend(name)),
+            when(
+                move || !options.with(Vec::is_empty),
+                move || menu(ui, options),
+            ),
+        )),
+    )
+    .into_any()
+}
+
+/// 空段落在原位写明是哪一段。
+fn placeholder(name: &'static str) -> impl IntoView {
+    let mut style = super::reading_style();
+    style.set_foreground(Some(SemanticColorRole::Faint));
+    row()
+        .css(css! { position: absolute; left: 0; right: 0; top: 0; padding: theme(space-md) theme(space-xxxl); pointer-events: none; })
+        .children(widget(Text::new(name).style(style)))
+}
+
+/// 压在上边框右侧的字段名，不占正文的位置。
+fn legend(name: &'static str) -> impl IntoView {
+    row()
+        .css(css! { position: absolute; left: 0; right: 0; top: -11px; padding: 0 theme(space-xxxl); justify-content: flex-end; pointer-events: none; })
+        .children(
+            widget(Stack::row(0.0).surface(SemanticColorRole::Background))
+                .css(css! { padding: 0 theme(space-sm); })
+                .children(muted(name)),
+        )
+}
+
+fn menu(ui: Ui, options: Computed<Vec<Candidate>>) -> impl IntoView {
+    ui.unseen.set(Some(ui.mention_menu));
     let selected = move || {
         ui.mention
             .with(|item| item.as_ref().map_or(0, |m| m.selected))
     };
-    let menu = move || {
-        ui.mention_unseen.set(true);
-        column()
-            .css(css! { width: 100%; flex-shrink: 0; padding: theme(space-xs); gap: theme(space-xxs); })
-            .node_ref(ui.mention_menu)
-            .children(each(
-                computed(move || options.get().into_iter().enumerate().collect::<Vec<_>>()),
-                |row: &(usize, (EntityRef, String, &str))| row.clone(),
-                move |(index, (entity, title, kind))| {
-                    list_row(title)
-                        .note(kind)
-                        .selected(move || selected() == index)
-                        .on_cx(send::<_, Activate>(Msg::InsertMention(entity)))
-                },
-            ))
-    };
-    captioned(
-        "正文",
-        muted("输入 @ 引用对象"),
-        widget(Card::new().kind(CardKind::Outlined).radius(RadiusTier::Md))
-            .children(
-                column().css(css! { width: 100%; height: 100%; }).children((
-                    column()
-                        .css(css! { width: 100%; flex-grow: 1; flex-basis: 0; min-height: 0; })
-                        .children(editor),
-                    when(move || !options.with(Vec::is_empty), menu),
-                )),
-            )
-            .css(css! { width: 100%; height: 360px; }),
+    widget(
+        Stack::column(0.0)
+            .surface(SemanticColorRole::Raised)
+            .border(SemanticColorRole::BorderSoft, HAIRLINE)
+            .radius(RadiusTier::Lg)
+            .elevation(ElevationRole::Surface),
     )
+    .css(css! { position: absolute; left: 16px; top: 100%; width: 280px; z-index: 20; padding: theme(space-xs); gap: theme(space-xxs); })
+    .node_ref(ui.mention_menu)
+    .children(each(
+        computed(move || options.get().into_iter().enumerate().collect::<Vec<_>>()),
+        Clone::clone,
+        move |(index, candidate)| {
+            let (label, message) = match candidate {
+                Candidate::Object(entity, title) => (title, Msg::InsertMention(entity)),
+                Candidate::New(title) => (format!("新建「{title}」"), Msg::CreateMention),
+            };
+            list_row(label)
+                .css(css! { border-radius: theme(radius-md); })
+                .selected(move || selected() == index)
+                .on_cx(send::<_, Activate>(message))
+        },
+    ))
 }
 
 /// 同一个 `@` 继续输入时保留关闭状态；内容没变就保留选中的行。
@@ -161,8 +277,9 @@ fn track(ui: Ui, next: Option<Mention>) {
     }
 }
 
-fn menu_key(ui: Ui, key: &str) -> bool {
-    let count = candidates(ui).len();
+fn menu_key(ui: Ui, key: &KeyInput) -> bool {
+    let options = candidates(ui);
+    let count = options.len();
     if count == 0 {
         return false;
     }
@@ -173,66 +290,77 @@ fn menu_key(ui: Ui, key: &str) -> bool {
             }
         });
     };
-    match key {
+    let creates = key.modifiers.control || key.modifiers.meta;
+    match key.logical.0.as_ref() {
         "ArrowDown" => change(&|item| item.selected = (item.selected + 1) % count),
         "ArrowUp" => change(&|item| item.selected = (item.selected + count - 1) % count),
-        "Enter" | "Tab" => ui.mention_chosen.set(true),
+        "Enter" if creates => {
+            if matches!(options.last(), Some(Candidate::New(_))) {
+                ui.editor_key.set(Some(EditorKey::CreateMention));
+            }
+        }
+        "Enter" | "Tab" => ui.editor_key.set(Some(EditorKey::Mention)),
         "Escape" => change(&|item| item.dismissed = true),
         _ => return false,
     }
     true
 }
 
-/// 正文引用的对象，以及提到当前对象的词条。
+/// 提到当前对象的其他对象，已经写在关系和经历里的不再列出。
 pub fn references(ui: Ui) -> impl IntoView {
-    // 同一个对象可能在正文和字段里各引用一次，只列一行；字段引用在字段旁打开。
-    let listed = move |outgoing: bool| {
-        computed(move || {
-            let Some(current) = ui.current() else {
-                return Vec::new();
-            };
-            ui.library.with(|library| {
-                let mut seen = HashSet::new();
-                library
-                    .references
-                    .iter()
-                    .filter(|item| !outgoing || item.field == MENTION_FIELD)
-                    .filter_map(|item| {
-                        let (own, other) = if outgoing {
-                            (&item.source, &item.target)
-                        } else {
-                            (&item.target, &item.source)
-                        };
-                        let title = (*own == current).then(|| title_of(library, other))??;
-                        Some((other.clone(), title))
-                    })
-                    .filter(|(other, _)| seen.insert(other.clone()))
-                    .collect::<Vec<_>>()
-            })
+    let open = signal(false);
+    let rows = computed(move || {
+        let Some(current) = ui.current() else {
+            return Vec::new();
+        };
+        let shown = [
+            relations::others(ui, &current),
+            experience::others(ui, &current),
+        ]
+        .concat();
+        ui.library.with(|library| {
+            let mut seen: HashSet<_> = shown.into_iter().collect();
+            library
+                .references
+                .iter()
+                .filter(|item| item.target == current)
+                .filter(|item| seen.insert(item.source.clone()))
+                .filter_map(|item| Some((item.source.clone(), title_of(library, &item.source)?)))
+                .collect::<Vec<_>>()
         })
-    };
-    let section = move |name: &'static str, outgoing: bool| {
-        let rows = listed(outgoing);
-        when(
-            move || !rows.with(Vec::is_empty),
-            move || {
-                captioned(
-                    move || format!("{name} {}", rows.with(Vec::len)),
-                    (),
-                    column()
-                        .css(css! { width: 100%; gap: theme(space-xxs); })
-                        .children(each(
+    });
+    when(
+        move || !rows.with(Vec::is_empty),
+        move || {
+            column()
+                .css(css! { width: 100%; padding: theme(space-xl) 0 0 0; gap: theme(space-xxs); })
+                .children((
+                    list_row(move || {
+                        format!(
+                            "另有 {} 处提到{}",
+                            rows.with(Vec::len),
+                            super::path_title(ui)
+                        )
+                    })
+                    .css(css! { padding: 0 theme(space-xxxl); })
+                    .on(move |_: &Activate| open.update(|open| *open = !*open)),
+                    when(open, move || {
+                        each(
                             rows,
                             |(entity, title)| (entity_key(entity), title.clone()),
                             |(entity, title)| {
-                                list_row(title).on_cx(send::<_, Activate>(Msg::Open(entity)))
+                                super::line(
+                                    title.clone(),
+                                    super::linked(&title, &title),
+                                    (),
+                                    Msg::Open(entity),
+                                )
                             },
-                        )),
-                )
-            },
-        )
-    };
-    (section("正文引用", true), section("被引用", false))
+                        )
+                    }),
+                ))
+        },
+    )
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! 审计：按严重程度分组列出问题，每条都能直接打开相关对象。
+//! 检查：按严重程度分组列出问题，每条都能直接打开相关对象。
 
 use std::sync::Arc;
 
@@ -40,7 +40,7 @@ pub fn page(ui: Ui) -> impl IntoView {
             move || !empty(),
             move || {
                 page_column((
-                    page_title("审计", ()),
+                    page_title("检查", ()),
                     LEVELS
                         .map(|(severity, name)| level(ui, severity, name))
                         .into_iter()

@@ -77,6 +77,8 @@ const SEMANTIC_MIN_SCORE: f32 = 0.3;
 pub struct Preferences {
     pub theme: ThemePreference,
     pub last_project_id: Option<String>,
+    /// 最近打开的对象，从新到旧，不分项目。
+    pub recent: Vec<EntityRef>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]

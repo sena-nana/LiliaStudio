@@ -53,6 +53,21 @@ pub fn tiptap_to_rich(value: &str) -> RichText {
     RichText::new(value.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
+/// 保存用的内容：只有普通段落时是纯文字，否则是 TipTap 文档。
+pub fn rich_to_stored(rich: &RichText) -> String {
+    let document = rich_to_tiptap(rich);
+    let plain = rich_to_tiptap(&RichText::new(rich.text())) == document
+        && !["bulletList", "orderedList", "blockquote", "horizontalRule"]
+            .iter()
+            .any(|kind| document.contains(&format!("\"type\":\"{kind}\"")))
+        && tiptap_to_rich(rich.text()).text() == rich.text();
+    if plain {
+        rich.text().into()
+    } else {
+        document
+    }
+}
+
 /// NanaUI RichText → TipTap 文档 JSON 字符串（与存量数据格式兼容）。
 pub fn rich_to_tiptap(rich: &RichText) -> String {
     let mut lines = Vec::new();
@@ -69,24 +84,37 @@ pub fn rich_to_tiptap(rich: &RichText) -> String {
 /// 正文里的 `@` 引用。外观由编辑器按主题上色，这里只记目标和名称。
 pub fn mention_object(target: &EntityRef, label: &str) -> RichObject {
     let id = intern(&entity_key(target)) as u64;
-    RichObject::label(id, label, mention_style([0.0, 0.0, 0.0, 1.0]))
+    RichObject::label(id, label, mention_style(UNTINTED))
 }
 
-fn mention_style(ink: [f32; 4]) -> RichLabelStyle {
+const UNTINTED: MentionColors = MentionColors {
+    text: [0.0, 0.0, 0.0, 1.0],
+    fill: [0.0; 4],
+};
+
+/// 引用的文字和底色，随主题变化。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MentionColors {
+    pub text: [f32; 4],
+    pub fill: [f32; 4],
+}
+
+fn mention_style(colors: MentionColors) -> RichLabelStyle {
     RichLabelStyle {
-        fill: [0.0; 4],
-        text: ink,
+        fill: colors.fill,
+        text: colors.text,
         scale: 1.0,
+        weight: Some(400),
         ..RichLabelStyle::default()
     }
 }
 
 /// 给引用上色。表单里的正文统一用默认色，避免切换主题被当成修改。
-pub fn tint_mentions(rich: &RichText, ink: [f32; 4]) -> RichText {
+pub fn tint_mentions(rich: &RichText, colors: MentionColors) -> RichText {
     let mut tinted = rich.clone();
     for (offset, object) in rich.objects() {
         if let Some(label) = object.tag_label() {
-            let object = RichObject::label(object.id, label.clone(), mention_style(ink));
+            let object = RichObject::label(object.id, label.clone(), mention_style(colors));
             tinted.set_object(*offset, object);
         }
     }
@@ -94,7 +122,11 @@ pub fn tint_mentions(rich: &RichText, ink: [f32; 4]) -> RichText {
 }
 
 pub fn untint_mentions(rich: &RichText) -> RichText {
-    tint_mentions(rich, [0.0, 0.0, 0.0, 1.0])
+    tint_mentions(rich, UNTINTED)
+}
+
+pub fn mentioned(object: u64) -> Option<EntityRef> {
+    parse_entity(&interned(object as usize)?)
 }
 
 static NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -455,7 +487,7 @@ fn node(kind: &str, content: Vec<Value>) -> Value {
 }
 
 fn mention_json(object: &RichObject) -> Option<Value> {
-    let target = parse_entity(&interned(object.id as usize)?)?;
+    let target = mentioned(object.id)?;
     Some(mention_node(&target, object.tag_label()?))
 }
 
@@ -619,7 +651,13 @@ mod tests {
         ])]);
         let rich = tiptap_to_rich(&document.to_string());
         assert_eq!(rich.objects().len(), 1);
-        let tinted = tint_mentions(&rich, [0.1, 0.5, 0.4, 1.0]);
+        let tinted = tint_mentions(
+            &rich,
+            MentionColors {
+                text: [0.1, 0.5, 0.4, 1.0],
+                fill: [0.9, 0.9, 0.9, 1.0],
+            },
+        );
         assert_ne!(tinted, rich);
         assert_eq!(untint_mentions(&tinted), rich);
 

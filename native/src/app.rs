@@ -32,9 +32,10 @@ use nana_ui::{
         rich::RichText,
         view::{with_refs, StorePath},
         ActionDescriptor, ActionRegistry, AppContext, CapturedStroke, CommandPalette,
-        CommandPaletteEvent, ContextPredicate, DesktopShell, Entity, FrameworkError, KeyBinding,
-        KeyContext, KeyModifiers, Keymap, KeymapState, OverlayHost, PanelInsets, PopoverAlignment,
-        StableNodeId, Task, ToastTone, Workspace, WorkspaceMutation, CONTEXT_MODAL,
+        CommandPaletteEvent, CommandPaletteItem, ContextPredicate, DesktopShell, DocumentId,
+        Entity, FrameworkError, KeyBinding, KeyContext, KeyModifiers, Keymap, KeymapState,
+        OverlayHost, PanelInsets, PopoverAlignment, StableNodeId, Task, ToastTone, Workspace,
+        WorkspaceMutation, CONTEXT_MODAL,
     },
     theme::space,
     widgets::{Breadcrumb, BreadcrumbItem, BreadcrumbTone},
@@ -45,22 +46,27 @@ use nana_ui::{
 
 use crate::{
     forms::{
-        FormsStoreFields, ProjectForm, ProviderForm, ProvidersForm, RelationForm, TemplateForm,
-        TraitForm,
+        Forms, FormsStoreFields, ProjectForm, ProviderForm, ProvidersForm, RelationForm,
+        TemplateForm, TraitForm,
     },
-    message::{Confirmation, LeaveChoice, Msg},
+    message::{Confirmation, Msg},
     palette,
-    rich_convert::{mention_object, tint_mentions},
+    rich_convert::mention_object,
     runner::JobRunner,
     ui::{
-        objects, parse_entity, title_of, Area, AssistantTab, Editor, Kind, Panel, ProviderCheck,
-        Selection, SettingsPage, Ui,
+        objects, parse_entity, title_of, Area, AssistantTab, Editor, EditorKey, Kind, Panel,
+        ProviderCheck, Selection, SettingsPage, Shelf, Ui, SUBJECT, TITLE,
     },
     views,
 };
 
 pub(crate) type Context = RuntimeProgramContext<Msg>;
 
+/// 停止输入这么久之后保存。
+const AUTOSAVE: Duration = Duration::from_millis(1500);
+/// 新出现的内容排好版所需的时间。
+const LAYOUT: Duration = Duration::from_millis(50);
+const RECENT_KEPT: usize = 40;
 const JOB_POLL: Duration = Duration::from_millis(800);
 const DIALOG_EXPORT: u64 = 1;
 const DIALOG_IMPORT: u64 = 2;
@@ -80,12 +86,15 @@ pub struct AmeyaApp<S> {
     notices: NoticeCenter<(), Msg>,
     surface: Option<Surface>,
     palette: Option<Palette>,
-    leaving: Option<Msg>,
     confirming: Option<Msg>,
     /// 进入设置前所在的页面，「返回」回到那里。
     before_settings: Area,
     system_dark: bool,
     poll_at: Option<Instant>,
+    reveal_at: Option<Instant>,
+    save_at: Option<Instant>,
+    /// 自动保存失败后等用户再次输入，不反复重试。
+    save_blocked: bool,
     serial: u64,
     started: Instant,
     source: PhantomData<S>,
@@ -185,6 +194,7 @@ impl<S: StudioSource> AmeyaApp<S> {
         self.studio()?.save_preferences(&Preferences {
             theme: self.ui.theme.get_untracked(),
             last_project_id: self.ui.project_id.get_untracked(),
+            recent: self.ui.recent.get_untracked(),
         })
     }
 
@@ -194,6 +204,7 @@ impl<S: StudioSource> AmeyaApp<S> {
         let templates = studio.prompt_templates()?;
         let providers = ProvidersForm::load(&studio.provider_settings()?);
         self.ui.theme.set(preferences.theme);
+        self.ui.recent.set(preferences.recent);
         self.ui.templates.set(templates);
         self.ui.provider.set(
             AiProviderKind::ALL
@@ -233,13 +244,61 @@ impl<S: StudioSource> AmeyaApp<S> {
         self.ui.saved.set(forms.clone());
         self.ui.forms.set(forms);
         self.ui.form_error.set(None);
+        self.ui.writing.set(None);
+        self.ui.fields.set(Vec::new());
+        self.ui.passages.set(Vec::new());
+        self.ui.details_open.set(matches!(
+            &selection,
+            Some(Selection::New(shelf)) if matches!(shelf.kind, Kind::Event | Kind::Axiom)
+        ));
+        self.ui.focus_next.set(
+            selection
+                .as_ref()
+                .filter(|selection| selection.entity().is_none())
+                .map(|_| TITLE),
+        );
+        self.save_at = None;
+        self.save_blocked = false;
         self.ui.relation_open.set(false);
         self.ui.trait_form.set(TraitForm::default());
         self.ui.trait_open.set(false);
         self.ui.selection.set(selection);
+        self.refresh_passages();
         self.ui.editor.set(editor);
         self.load_suggestions();
         self.load_versions();
+    }
+
+    /// 有内容的段落才显示；一段都没有时留下第一段，好有地方写。
+    fn refresh_passages(&self) {
+        let Some(kind) = self.kind() else {
+            return;
+        };
+        let writing = self
+            .ui
+            .writing
+            .with_untracked(|writing| writing.as_ref().map(|writing| writing.field));
+        let shown = self.ui.forms.with(|forms| {
+            let passages = forms.passages(kind);
+            let mut shown: Vec<_> = passages
+                .iter()
+                .filter(|(name, text)| !text.text().trim().is_empty() || writing == Some(name))
+                .map(|(name, _)| *name)
+                .collect();
+            if shown.is_empty() {
+                shown.extend(passages.first().map(|(name, _)| *name));
+            }
+            shown
+        });
+        if self.ui.passages.get_untracked() != shown {
+            self.ui.passages.set(shown);
+        }
+    }
+
+    fn kind(&self) -> Option<Kind> {
+        self.ui
+            .selection
+            .with_untracked(|selection| selection.as_ref().and_then(Selection::kind))
     }
 
     fn load_suggestions(&self) {
@@ -266,7 +325,11 @@ impl<S: StudioSource> AmeyaApp<S> {
     }
 
     fn open(&mut self, entity: EntityRef) -> Result<(), String> {
-        let kind = Kind::of(&entity).ok_or("这类记录不能单独打开")?;
+        let shelf = self
+            .ui
+            .library
+            .with(|library| Shelf::containing(library, &entity))
+            .ok_or("对象不存在，可能已被删除")?;
         if self
             .ui
             .library
@@ -275,31 +338,27 @@ impl<S: StudioSource> AmeyaApp<S> {
         {
             return Err("对象不存在，可能已被删除".into());
         }
-        self.show(kind);
-        let hidden = self.ui.filter.with(|filter| {
-            let filter = filter.trim().to_lowercase();
-            !filter.is_empty()
-                && !self.ui.library.with(|library| {
-                    objects(library)
-                        .iter()
-                        .any(|row| row.entity == entity && row.text.contains(&filter))
-                })
+        self.show(shelf);
+        self.ui.recent.update(|recent| {
+            recent.retain(|item| *item != entity);
+            recent.insert(0, entity.clone());
+            recent.truncate(RECENT_KEPT);
         });
-        if hidden {
-            self.ui.filter.set(String::new());
-        }
         self.edit(Some(Selection::Existing(entity)));
-        Ok(())
+        self.save_preferences()
     }
 
-    fn show(&self, kind: Kind) {
+    fn show(&self, shelf: Shelf) {
         self.ui.area.set(Area::Library);
-        if self.ui.kind.get_untracked() != kind {
-            self.ui.kind.set(kind);
+        if self.ui.shelf.get_untracked() != shelf {
+            self.ui.shelf.set(shelf);
             self.ui.filter.set(String::new());
         }
     }
 
+    // ---- 保存 ----
+
+    /// 写入当前内容，不改动正在输入的文字。
     fn save(&mut self) -> Result<(), String> {
         let Some(selection) = self.ui.selection.get_untracked() else {
             return Ok(());
@@ -307,23 +366,171 @@ impl<S: StudioSource> AmeyaApp<S> {
         let Some(kind) = selection.kind() else {
             return Ok(());
         };
+        self.save_at = None;
         let result = self.write_draft(kind, selection.entity());
-        self.ui.form_error.set(result.as_ref().err().cloned());
-        let id = result?;
-        let written = self.ui.forms.get_untracked();
-        let selection = Selection::Existing(kind.entity(&id));
+        self.save_blocked = result.is_err();
+        if let Err(error) = &result {
+            self.ui.form_error.set(Some(format!("没能保存：{error}")));
+        }
+        let entity = kind.entity(&result?);
+        self.ui.saved.set(self.ui.forms.get_untracked());
         self.load_library()?;
+        if let Some(shelf) = self
+            .ui
+            .library
+            .with(|library| Shelf::containing(library, &entity))
+        {
+            self.ui.shelf.set_if_changed(shelf);
+        }
+        self.ui.selection.set(Some(Selection::Existing(entity)));
+        self.load_suggestions();
+        self.load_versions();
+        Ok(())
+    }
+
+    /// 离开字段：保存，并把标签、数值这类内容换成存下来的写法。
+    fn written(&mut self, field: &str) -> Result<(), String> {
+        let Some(kind) = self.kind() else {
+            return Ok(());
+        };
+        self.fold_title(kind);
+        if self.ui.forms.with(|forms| forms.title(kind).is_empty()) {
+            let saved = self.ui.saved.with(|saved| saved.title(kind).to_string());
+            if saved.is_empty() {
+                // 新对象还没有名称，等写了名称或离开时再保存。
+                return Ok(());
+            }
+            self.ui
+                .form_error
+                .set(Some(format!("名称不能为空，已恢复为「{saved}」。")));
+            self.ui.forms.update(|forms| forms.set_title(kind, saved));
+        } else if self.ui.dirty() {
+            self.ui.form_error.set(None);
+        }
+        if self.ui.dirty() {
+            self.save()?;
+        }
+        let selection = self.ui.selection.get_untracked();
         let mut forms = self
             .ui
             .library
-            .with(|library| Ui::forms_for(library, Some(&selection)));
-        // 正文往返转换可能合并相邻样式，沿用编辑器里的值以保住光标。
-        forms.entry.body = written.entry.body;
-        self.ui.saved.set(forms.clone());
-        self.ui.forms.set(forms);
-        self.ui.selection.set(Some(selection));
-        self.load_suggestions();
-        self.load_versions();
+            .with(|library| Ui::forms_for(library, selection.as_ref()));
+        if selection.as_ref().and_then(Selection::entity).is_some() {
+            // 富文本往返转换可能合并相邻样式，沿用编辑器里的值以保住光标。
+            self.ui.forms.with(|written| forms.keep_passages(written));
+            self.ui.saved.set(forms.clone());
+            self.ui.forms.set(forms.clone());
+            self.ui.writing.update(|writing| {
+                if let Some(writing) = writing.as_mut().filter(|writing| writing.field != field) {
+                    writing.before = forms;
+                }
+            });
+        }
+        self.refresh_passages();
+        Ok(())
+    }
+
+    /// 粘贴的名称可能带换行。
+    fn fold_title(&self, kind: Kind) {
+        let title = self.ui.forms.with(|forms| forms.title(kind).to_string());
+        if title.contains('\n') {
+            let folded = title.split_whitespace().collect::<Vec<_>>().join(" ");
+            self.ui.forms.update(|forms| forms.set_title(kind, folded));
+        }
+    }
+
+    /// 换掉当前内容之前先保存；没写名称的新对象用「未命名」保住已经写下的内容。
+    fn settle(&mut self) -> Result<(), String> {
+        let (Some(kind), true) = (self.kind(), self.ui.dirty()) else {
+            return Ok(());
+        };
+        let untitled = self.ui.forms.with(|forms| forms.title(kind).is_empty());
+        if untitled && self.current_entity().is_err() {
+            let title = views::untitled(&self.ui.shelf.get_untracked());
+            self.ui.forms.update(|forms| forms.set_title(kind, title));
+        }
+        self.written("")
+    }
+
+    /// 名称写到一半不保存，否则半截名称会同步到所有引用它的地方。
+    fn autosaves(&self) -> bool {
+        let naming = self.ui.writing.with_untracked(|writing| {
+            writing
+                .as_ref()
+                .is_some_and(|writing| [TITLE, SUBJECT].contains(&writing.field))
+        });
+        !naming
+            && !self.save_blocked
+            && self.ui.dirty()
+            && self
+                .kind()
+                .is_some_and(|kind| self.ui.forms.with(|forms| !forms.title(kind).is_empty()))
+    }
+
+    fn autosave(&mut self) -> Result<(), String> {
+        self.save_at = None;
+        if self.autosaves() {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// 放弃这一次输入，回到开始写之前。
+    fn abandon(&mut self, cx: &mut AppContext, document: DocumentId) -> Result<(), FrameworkError> {
+        if let Some(writing) = self.ui.writing.get_untracked() {
+            self.ui.forms.set(writing.before);
+            cx.clear_focus(document)?;
+        }
+        Ok(())
+    }
+
+    fn editor_key(
+        &mut self,
+        key: EditorKey,
+        cx: &mut AppContext,
+        document: DocumentId,
+    ) -> Result<(), String> {
+        let framework = |error: FrameworkError| format!("界面更新失败：{error}");
+        match key {
+            EditorKey::Mention => match views::mentions::chosen(self.ui) {
+                Some(target) => self.insert_mention(&target, cx),
+                None => self.create_mention(cx),
+            },
+            EditorKey::CreateMention => self.create_mention(cx),
+            EditorKey::Finish => {
+                // 名称写完，还没有内容时接着写第一段。
+                let next = self.kind().and_then(|kind| {
+                    self.ui.forms.with(|forms| {
+                        forms
+                            .passages(kind)
+                            .first()
+                            .filter(|(_, text)| text.is_empty())
+                            .map(|(name, _)| *name)
+                    })
+                });
+                match next {
+                    Some(field) => self.focus_field(field, cx),
+                    None => cx.clear_focus(document).map(drop),
+                }
+                .map_err(framework)
+            }
+        }
+    }
+
+    fn focus_field(&self, field: &'static str, cx: &mut AppContext) -> Result<(), FrameworkError> {
+        let found = self.ui.fields.with_untracked(|fields| {
+            fields
+                .iter()
+                .find(|(name, _)| *name == field)
+                .map(|(_, id)| *id)
+        });
+        let document = found.and_then(|id| cx.world().document_of(id));
+        match found.zip(document) {
+            Some((id, document)) => {
+                cx.focus_node(document, id)?;
+            }
+            None => self.ui.focus_next.set(Some(field)),
+        }
         Ok(())
     }
 
@@ -342,11 +549,25 @@ impl<S: StudioSource> AmeyaApp<S> {
                     .save_entry(id, forms.entry.draft(&project, original))
                     .map(|saved| saved.id)
             }
-            Kind::Character => studio
-                .save_character(id, forms.character.draft(&project), &forms.character.links)
-                .map(|saved| saved.id),
+            Kind::Character => {
+                let original = library
+                    .characters
+                    .iter()
+                    .find(|item| Some(item.id.as_str()) == id);
+                studio
+                    .save_character(
+                        id,
+                        forms.character.draft(&project, original),
+                        &forms.character.links,
+                    )
+                    .map(|saved| saved.id)
+            }
             Kind::Event => {
-                let (draft, participants) = forms.event.draft(&project);
+                let original = library
+                    .events
+                    .iter()
+                    .find(|item| Some(item.id.as_str()) == id);
+                let (draft, participants) = forms.event.draft(&project, original);
                 studio
                     .save_event(id, draft, participants, &forms.event.links)
                     .map(|saved| saved.id)
@@ -367,24 +588,17 @@ impl<S: StudioSource> AmeyaApp<S> {
         })
     }
 
-    /// 菜单在下一次布局后才有位置，所以由打开它之后的下一个按键事件（通常是松开按键）滚动。
-    /// 鼠标事件不触发，否则按下时页面移动会点错行。
-    fn reveal_mention_menu(&self, cx: &mut AppContext) -> Result<(), FrameworkError> {
-        let (true, Some(page), Some(menu)) = (
-            self.ui.mention_unseen.get_untracked(),
-            self.ui.object_page.get_untracked(),
-            self.ui.mention_menu.get_untracked(),
-        ) else {
+    /// 新内容要等下一次布局才有位置，所以由稍后的唤醒来滚动。
+    fn reveal(&self, cx: &mut AppContext) -> Result<(), FrameworkError> {
+        let Some(node) = self.ui.unseen.get_untracked() else {
             return Ok(());
         };
-        if cx
-            .world()
-            .layout_box(menu)
-            .is_some_and(|area| area.height > 0.0)
+        if let (Some(page), Some(node)) =
+            (self.ui.object_page.get_untracked(), node.get_untracked())
         {
-            self.ui.mention_unseen.set(false);
-            cx.scroll_into_view(Entity::from_stable_id(page), menu, 0.0)?;
+            cx.scroll_into_view(Entity::from_stable_id(page), node, 0.0)?;
         }
+        self.ui.unseen.set(None);
         Ok(())
     }
 
@@ -392,19 +606,14 @@ impl<S: StudioSource> AmeyaApp<S> {
         let failed = |error: FrameworkError| format!("插入引用失败：{error}");
         let title = self.ui.library.with(|library| title_of(library, target));
         let (Some(id), Some(mention), Some(title)) = (
-            self.ui.body_editor.get_untracked(),
+            self.ui.mention_editor.get_untracked(),
             self.ui.mention.get_untracked(),
             title,
         ) else {
             return Ok(());
         };
         let editor = Entity::<RichTextEditor>::from_stable_id(id);
-        let mut document = RichText::builder();
-        document.object(mention_object(target, &title));
-        let tinted = tint_mentions(&document.build(), views::mentions::ink(&self.theme()));
-        let Some((_, object)) = tinted.objects().first().cloned() else {
-            return Ok(());
-        };
+        let object = mention_object(target, &title);
         self.ui.mention.set(None);
         RichTextEditor::edit(
             cx,
@@ -417,6 +626,20 @@ impl<S: StudioSource> AmeyaApp<S> {
             cx.focus_node(document, id).map_err(failed)?;
         }
         Ok(())
+    }
+
+    /// 没有合适的对象时，直接用 `@` 后面的文字新建一个。
+    fn create_mention(&mut self, cx: &mut AppContext) -> Result<(), String> {
+        let Some(mention) = self.ui.mention.get_untracked() else {
+            return Ok(());
+        };
+        let mut form = Forms::blank(0).entry;
+        form.title = mention.typed;
+        let created = self
+            .studio()?
+            .save_entry(None, form.draft(&self.project_id()?, None))?;
+        self.load_library()?;
+        self.insert_mention(&Kind::Entry.entity(&created.id), cx)
     }
 
     fn delete(&mut self) -> Result<(), String> {
@@ -619,20 +842,16 @@ impl<S: StudioSource> AmeyaApp<S> {
         else {
             return Err("任务记录不存在".into());
         };
-        self.show(Kind::Entry);
-        self.edit(Some(Selection::New(Kind::Entry)));
+        let shelf = Shelf::of(Kind::Entry);
+        self.show(shelf.clone());
+        self.edit(Some(Selection::New(shelf)));
         let title: String = job.input_summary.chars().take(40).collect();
         self.ui.forms.entry().update(|entry| {
             entry.title = title;
             entry.body = RichText::new(job.output_text);
         });
-        // 富文本编辑器只在创建时读取初值，填好正文后换一个编辑器。
-        self.serial += 1;
-        self.ui.editor.set(Some(Editor {
-            kind: Kind::Entry,
-            serial: self.serial,
-        }));
-        Ok(())
+        self.save()?;
+        self.open(self.current_entity()?)
     }
 
     // ---- 设置 ----
@@ -774,7 +993,7 @@ impl<S: StudioSource> AmeyaApp<S> {
         if self.palette.is_some() {
             return self.close_palette(cx);
         }
-        let items = palette::items("", &[], &[]);
+        let items = self.palette_items("", &[]);
         let Some(document) = cx.world().document_of(overlay.stable_id()) else {
             return Ok(());
         };
@@ -790,6 +1009,13 @@ impl<S: StudioSource> AmeyaApp<S> {
         Ok(())
     }
 
+    fn palette_items(&self, query: &str, semantic: &[SearchResult]) -> Vec<CommandPaletteItem> {
+        let recent = self.ui.recent.get_untracked();
+        self.ui
+            .library
+            .with_untracked(|library| palette::items(query, &recent, &objects(library), semantic))
+    }
+
     fn close_palette(&mut self, cx: &mut AppContext) -> Result<(), FrameworkError> {
         if let (Some(palette), Some(surface)) = (self.palette.take(), self.surface.as_ref()) {
             cx.dismiss_overlay(surface.overlay)?;
@@ -800,10 +1026,7 @@ impl<S: StudioSource> AmeyaApp<S> {
 
     fn refresh_palette(&mut self, cx: &mut AppContext) -> Result<(), FrameworkError> {
         if let Some(open) = &self.palette {
-            let items = self
-                .ui
-                .library
-                .with(|library| palette::items(&open.query, &objects(library), &open.semantic));
+            let items = self.palette_items(&open.query, &open.semantic);
             cx.update_component(open.entity, |view, _| {
                 view.items = items;
                 view.selected = 0;
@@ -871,10 +1094,14 @@ impl<S: StudioSource> AmeyaApp<S> {
         context: &Context,
         update: &mut RuntimeProgramUpdate,
     ) {
-        if message.leaves_editor() && self.ui.dirty() && !self.stays(&message) {
-            self.leaving = Some(message);
-            self.ui.leaving.set(true);
-            return;
+        if message.leaves_editor() && !self.stays(&message) {
+            if let Err(error) = self.settle() {
+                self.post(
+                    Notice::message(format!("没能保存：{error}"), ToastTone::Danger)
+                        .action("放弃修改", Msg::Revert),
+                );
+                return;
+            }
         }
         let discards = message.leaves_template() && self.ui.template_dirty();
         let confirmation = if discards {
@@ -895,7 +1122,6 @@ impl<S: StudioSource> AmeyaApp<S> {
     fn stays(&self, message: &Msg) -> bool {
         self.ui.selection.with(|selection| match message {
             Msg::Open(entity) => selection.as_ref().and_then(Selection::entity) == Some(entity),
-            Msg::ShowKind(kind) => selection.as_ref().and_then(Selection::kind) == Some(*kind),
             _ => false,
         })
     }
@@ -923,20 +1149,10 @@ impl<S: StudioSource> AmeyaApp<S> {
         match message {
             Msg::Go(Area::Settings) => self.open_settings(self.ui.settings_page.get_untracked())?,
             Msg::Go(area) => self.ui.area.set(area),
-            Msg::ShowKind(kind) => {
-                self.show(kind);
-                if !stays {
-                    self.edit(None);
-                }
+            Msg::ShowShelf(shelf) => {
+                self.show(shelf);
+                self.edit(None);
             }
-            Msg::ToggleKind(kind) => self.ui.collapsed.update(|kinds| {
-                match kinds.iter().position(|item| *item == kind) {
-                    Some(index) => {
-                        kinds.remove(index);
-                    }
-                    None => kinds.push(kind),
-                }
-            }),
             Msg::TogglePanel(panel) => self
                 .ui
                 .panel
@@ -948,24 +1164,16 @@ impl<S: StudioSource> AmeyaApp<S> {
 
             Msg::Open(_) if stays => self.ui.area.set(Area::Library),
             Msg::Open(entity) => self.open(entity)?,
-            Msg::New(kind) => {
+            Msg::New(shelf) => {
                 self.project_id()?;
-                self.show(kind);
-                self.edit(Some(Selection::New(kind)));
+                self.show(shelf.clone());
+                self.edit(Some(Selection::New(shelf)));
             }
             Msg::InsertMention(target) => self.insert_mention(&target, cx)?,
-            Msg::Save => {
-                let new = self
-                    .ui
-                    .selection
-                    .with(|selection| matches!(selection, Some(Selection::New(_))));
-                if new || self.ui.dirty() {
-                    // 校验错误显示在保存按钮旁，不重复弹通知。
-                    if self.save().is_err() && self.ui.form_error.with(Option::is_none) {
-                        return Err("保存后刷新数据失败，请重新打开项目".into());
-                    }
-                }
-            }
+            Msg::CreateMention => self.create_mention(cx)?,
+            // 原因写在名称下方，不重复弹通知。
+            Msg::Save => drop(self.written("")),
+            Msg::Written(field) => drop(self.written(field)),
             Msg::Revert => {
                 let selection = self
                     .ui
@@ -974,6 +1182,16 @@ impl<S: StudioSource> AmeyaApp<S> {
                     .filter(|selection| selection.entity().is_some());
                 self.edit(selection);
             }
+            Msg::AddPassage(field) => {
+                self.ui.passages.update(|shown| {
+                    if !shown.contains(&field) {
+                        shown.push(field);
+                    }
+                });
+                self.focus_field(field, cx)
+                    .map_err(|error| format!("无法定位到{field}：{error}"))?;
+            }
+            Msg::ToggleDetails => self.ui.details_open.update(|open| *open = !*open),
             Msg::Delete => self.delete()?,
             Msg::RestoreObject(entity) => {
                 self.studio()?.restore_object(&entity)?;
@@ -993,18 +1211,6 @@ impl<S: StudioSource> AmeyaApp<S> {
                 self.notify("已恢复备份", ToastTone::Success);
             }
 
-            Msg::Leave(choice) => {
-                self.ui.leaving.set(false);
-                let target = self.leaving.take();
-                match choice {
-                    LeaveChoice::Stay => return Ok(()),
-                    LeaveChoice::Save => self.save()?,
-                    LeaveChoice::Discard => self.edit(None),
-                }
-                if let Some(target) = target {
-                    self.finish(target, cx, context, update);
-                }
-            }
             Msg::Confirm(accepted) => {
                 self.ui.confirming.set(false);
                 if let Some(target) = self.confirming.take().filter(|_| accepted) {
@@ -1406,11 +1612,13 @@ impl<S: StudioSource> ApplicationState for AmeyaApp<S> {
             notices: NoticeCenter::default(),
             surface: None,
             palette: None,
-            leaving: None,
             confirming: None,
             before_settings: Area::Library,
             system_dark: context.system_appearance() == Some(SystemAppearance::Dark),
             poll_at: None,
+            reveal_at: None,
+            save_at: None,
+            save_blocked: false,
             serial: 0,
             started: Instant::now(),
             source: PhantomData,
@@ -1495,22 +1703,26 @@ impl<S: StudioSource> ApplicationState for AmeyaApp<S> {
         };
         let document = window.document.document();
         let cx = window.document.context_mut();
-        if matches!(input.event.payload, InputPayload::Key(_)) {
-            self.reveal_mention_menu(cx)?;
+        self.ui.entering.set_if_changed(false);
+        if let InputPayload::Key(key) = &input.event.payload {
+            self.save_blocked = false;
+            if self.save_at.is_some() {
+                self.save_at = Some(Instant::now() + AUTOSAVE);
+            }
+            let escape = key.is_pressed() && key.logical.0.as_ref() == "Escape";
+            if escape
+                && !input.disposition.handled
+                && self.palette.is_none()
+                && self.ui.writing.with_untracked(Option::is_some)
+            {
+                self.abandon(cx, document)?;
+                return Ok(RuntimeProgramUpdate::redraw(id));
+            }
         }
-        if self.ui.mention_chosen.get_untracked() {
-            self.ui.mention_chosen.set(false);
-            let selected = self
-                .ui
-                .mention
-                .with_untracked(|mention| mention.as_ref().map_or(0, |item| item.selected));
-            let chosen = views::mentions::candidates(self.ui)
-                .into_iter()
-                .nth(selected);
-            if let Some((target, ..)) = chosen {
-                if let Err(error) = self.insert_mention(&target, cx) {
-                    self.notify(error, ToastTone::Danger);
-                }
+        if let Some(key) = self.ui.editor_key.get_untracked() {
+            self.ui.editor_key.set(None);
+            if let Err(error) = self.editor_key(key, cx, document) {
+                self.notify(error, ToastTone::Danger);
             }
             return Ok(RuntimeProgramUpdate::redraw(id));
         }
@@ -1585,23 +1797,46 @@ impl<S: StudioSource> ApplicationState for AmeyaApp<S> {
     }
 
     fn next_wakeup(&self) -> Option<Instant> {
-        self.poll_at
+        [self.poll_at, self.save_at, self.reveal_at]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn wake(
         &mut self,
         now: Instant,
-        _: &mut HashMap<WindowId, ApplicationWindow>,
+        windows: &mut HashMap<WindowId, ApplicationWindow>,
         context: &Context,
     ) -> RuntimeProgramUpdate {
+        if self.reveal_at.is_some_and(|at| at <= now) {
+            self.reveal_at = None;
+            if let Some(window) = windows.get_mut(&context.window_id()) {
+                if let Err(error) = self.reveal(window.document.context_mut()) {
+                    self.notify(format!("界面更新失败：{error}"), ToastTone::Danger);
+                }
+            }
+            return RuntimeProgramUpdate::redraw_all();
+        }
         if self.poll_at.is_some_and(|at| at <= now) {
             self.poll_at = None;
             context.dispatch(Msg::JobsChanged);
+        }
+        if self.save_at.is_some_and(|at| at <= now) {
+            // 原因写在名称下方，不重复弹通知。
+            let _ = self.autosave();
+            return RuntimeProgramUpdate::redraw_all();
         }
         RuntimeProgramUpdate::default()
     }
 
     fn prepare(&mut self, window: &mut ApplicationWindow, context: &Context) {
+        if self.save_at.is_none() && self.autosaves() {
+            self.save_at = Some(Instant::now() + AUTOSAVE);
+        }
+        if self.reveal_at.is_none() && self.ui.unseen.with_untracked(Option::is_some) {
+            self.reveal_at = Some(Instant::now() + LAYOUT);
+        }
         self.sync(window.document.context_mut(), context);
     }
 }
@@ -1650,11 +1885,10 @@ fn shortcuts() -> Vec<(&'static str, &'static str, &'static str, Msg)> {
         ("palette.toggle", "搜索与命令", "k", Msg::TogglePalette),
         ("editor.save", "保存", "s", Msg::Save),
         ("sidebar.toggle", "切换侧栏", "b", Msg::ToggleSidebar),
-        ("go.library", "资料", "1", Msg::Go(Area::Library)),
-        ("go.graph", "图谱", "2", Msg::Go(Area::Graph)),
-        ("go.timeline", "时间线", "3", Msg::Go(Area::Timeline)),
-        ("go.audit", "审计", "4", Msg::Go(Area::Audit)),
-        ("go.assistant", "助手", "5", Msg::Go(Area::Assistant)),
+        ("go.audit", "检查", "1", Msg::Go(Area::Audit)),
+        ("go.timeline", "时间线", "2", Msg::Go(Area::Timeline)),
+        ("go.graph", "图谱", "3", Msg::Go(Area::Graph)),
+        ("go.assistant", "助手", "4", Msg::Go(Area::Assistant)),
     ]
 }
 

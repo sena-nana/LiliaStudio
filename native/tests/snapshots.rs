@@ -19,19 +19,23 @@ fn library(theme: ThemePreference, tag: &str) {
     shot(&mut bench, tag, "collection");
     bench.click("艾琳");
     shot(&mut bench, tag, "character");
-    bench.click("关系");
-    shot(&mut bench, tag, "relations");
-    bench.click("添加关系");
+    bench.focus("简介");
+    shot(&mut bench, tag, "writing");
+    bench.leave();
+    bench.menu("属性");
+    shot(&mut bench, tag, "details");
+    bench.menu("添加关系");
+    bench.revealed();
     shot(&mut bench, tag, "relation-form");
-    bench.click("成长");
-    bench.click("添加变化");
+    bench.click("取消");
+    bench.menu("记录变化");
+    bench.revealed();
     shot(&mut bench, tag, "growth");
     bench.click("问助手");
     shot(&mut bench, tag, "beside");
-    bench.click("月光金属");
-    bench.click("关系");
-    shot(&mut bench, tag, "suggestions");
     bench.click("关闭面板");
+    bench.open("物品", "月光金属");
+    shot(&mut bench, tag, "entry");
     bench.focus("正文");
     bench.press("End", true);
     bench.type_text("由@");
@@ -39,26 +43,27 @@ fn library(theme: ThemePreference, tag: &str) {
     shot(&mut bench, tag, "mention-menu");
     bench.press("Enter", false);
     shot(&mut bench, tag, "mention");
-    bench.click("撤销修改");
-    bench.click("北方城墙");
-    bench.fill("标题", "北方长城");
-    shot(&mut bench, tag, "entry");
-    bench.click("事件");
-    shot(&mut bench, tag, "leaving");
-    bench.click("放弃修改");
-    bench.click("饥荒之夜");
+    bench.press("Escape", false);
+    bench.write("名称", "");
+    bench.leave();
+    shot(&mut bench, tag, "title-restored");
+    bench.open("事件", "饥荒之夜");
     shot(&mut bench, tag, "event");
+    bench.menu("属性");
+    shot(&mut bench, tag, "event-details");
     bench.click("规则");
-    bench.click("新建规则");
+    shot(&mut bench, tag, "rules");
+    bench.click("新建");
     shot(&mut bench, tag, "axiom");
     bench.press("k", true);
+    shot(&mut bench, tag, "recent");
     bench.type_text("城墙");
     shot(&mut bench, tag, "palette");
 }
 
 fn areas(theme: ThemePreference, tag: &str) {
     let mut bench = Bench::with_ai(theme);
-    for (key, name) in [("2", "graph"), ("3", "timeline"), ("4", "audit")] {
+    for (key, name) in [("1", "audit"), ("2", "timeline"), ("3", "graph")] {
         bench.press(key, true);
         shot(&mut bench, tag, name);
     }
@@ -67,11 +72,10 @@ fn areas(theme: ThemePreference, tag: &str) {
     bench.click("编辑当前项目…");
     shot(&mut bench, tag, "project-dialog");
     bench.click("取消");
-    bench.click("罗恩");
-    bench.click("更多操作");
-    bench.click("在图谱中查看");
+    bench.open("角色", "罗恩");
+    bench.menu("在图谱中查看");
     shot(&mut bench, tag, "graph-node");
-    bench.press("5", true);
+    bench.press("4", true);
     shot(&mut bench, tag, "assistant-empty");
     bench.fill("问题", "罗恩会信任北境吗？");
     bench.click("发送");
@@ -100,19 +104,19 @@ fn areas(theme: ThemePreference, tag: &str) {
 
 fn links(theme: ThemePreference, tag: &str) {
     let mut bench = Bench::with_ai(theme);
-    bench.click("矿脉失窃");
+    bench.open("事件", "矿脉失窃");
+    bench.menu("属性");
     shot(&mut bench, tag, "link-field");
-    bench.click("罗恩");
-    bench.fill("阵营", "银");
+    bench.open("角色", "罗恩");
+    bench.menu("属性");
+    bench.write("阵营", "银");
     shot(&mut bench, tag, "link-candidates");
-    bench.fill("阵营", "银港商会");
-    bench.click("保存");
-    bench.click("审计");
+    bench.write("阵营", "银港商会");
+    bench.click("检查");
     shot(&mut bench, tag, "link-audit");
-    bench.click("罗恩");
-    bench.fill("动机", "弥补过错");
-    bench.click("保存");
-    bench.click("更多操作");
+    bench.open("角色", "罗恩");
+    bench.write("动机", "弥补过错");
+    bench.leave();
     bench.click("修改历史");
     bench.click("最初的内容");
     shot(&mut bench, tag, "history");
