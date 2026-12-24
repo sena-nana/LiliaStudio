@@ -11,11 +11,10 @@ use std::{
 use ameya_core::{
     ai::settings::AiProviderKind,
     domain::{
-        character_trait_delta::CharacterTraitDeltaRecordDraft,
         check_waiver::CheckWaiver,
         project::ProjectDraft,
         proposal::ProposalContent,
-        relation::{EntityRef, RelationDraft},
+        relation::{EntityRef, EventSpan, RelationDraft},
     },
     services::{
         audit::{audit_snapshot, disputed_rumors},
@@ -50,8 +49,8 @@ use nana_ui::{
 
 use crate::{
     forms::{
-        Forms, FormsStoreFields, NoteForm, ProjectForm, ProviderForm, ProvidersForm, RelationForm,
-        TemplateForm, TraitForm,
+        ChangeForm, Forms, FormsStoreFields, NoteForm, ProjectForm, ProviderForm, ProvidersForm,
+        RelationForm, TemplateForm,
     },
     message::{Confirmation, Msg},
     palette,
@@ -184,9 +183,11 @@ impl<S: StudioSource> AmeyaApp<S> {
         self.ui.project_id.set(id);
         self.ui.filter.set(String::new());
         self.ui.graph_focus.set(None);
+        self.ui.graph_center.set(None);
         self.ui.graph_moved.set(Default::default());
         self.ui.graph_viewport.set(None);
         self.ui.timeline_who.set(Some("".into()));
+        self.ui.moment.set(Some("".into()));
         self.ui.ask_target.set(Some("".into()));
         self.ui.job_id.set(None);
         self.ui.index.set(None);
@@ -272,8 +273,7 @@ impl<S: StudioSource> AmeyaApp<S> {
         self.save_at = None;
         self.save_blocked = false;
         self.ui.relation_open.set(false);
-        self.ui.trait_form.set(TraitForm::default());
-        self.ui.trait_open.set(false);
+        self.ui.change_open.set(false);
         self.ui.selection.set(selection);
         self.refresh_passages();
         self.ui.editor.set(editor);
@@ -962,6 +962,7 @@ impl<S: StudioSource> AmeyaApp<S> {
                 description: suggestion.description,
                 confidence: suggestion.confidence,
                 directed: suggestion.directed,
+                span: EventSpan::default(),
             },
         )?;
         self.load_library()?;
@@ -969,23 +970,45 @@ impl<S: StudioSource> AmeyaApp<S> {
         Ok(())
     }
 
-    fn save_trait(&mut self) -> Result<(), String> {
+    fn edit_change(&mut self, id: Option<&str>) -> Result<(), String> {
         let current = self.current_entity()?;
-        let form = self.ui.trait_form.get_untracked();
-        if form.delta == 0.0 {
-            return Err("变化量不能为 0".into());
+        let form = match id {
+            Some(id) => self
+                .ui
+                .library
+                .with(|library| {
+                    let change = library.changes.iter().find(|change| change.id == id)?;
+                    Some(ChangeForm::load(change))
+                })
+                .ok_or("这条变化不存在，可能已被删除")?,
+            None => ChangeForm::blank(&current),
+        };
+        self.ui.change.set(form);
+        self.ui.change_open.set(true);
+        Ok(())
+    }
+
+    fn save_change(&mut self) -> Result<(), String> {
+        let change = self.ui.change.get_untracked().change()?;
+        self.studio()?.save_change(change)?;
+        self.ui.change_open.set(false);
+        self.load_library()?;
+        self.load_versions();
+        Ok(())
+    }
+
+    fn delete_change(&mut self, id: &str) -> Result<(), String> {
+        let undo = self.studio()?.delete_change(id)?;
+        self.ui.change_open.set(false);
+        self.load_library()?;
+        self.load_versions();
+        if let Some(undo) = undo {
+            self.post(
+                Notice::message("已删除变化", ToastTone::Info)
+                    .action("撤销", Msg::UndoEdit(Box::new(undo))),
+            );
         }
-        self.studio()?
-            .add_trait_delta(CharacterTraitDeltaRecordDraft {
-                project_id: self.project_id()?,
-                character_id: current.entity_id,
-                source_event_id: form.event_id.ok_or("请选择引起变化的事件")?,
-                trait_name: form.trait_name,
-                delta: form.delta as f32,
-                reason: form.reason,
-            })?;
-        self.ui.trait_open.set(false);
-        self.load_library()
+        Ok(())
     }
 
     // ---- AI 任务 ----
@@ -1092,6 +1115,7 @@ impl<S: StudioSource> AmeyaApp<S> {
                 question,
                 template_id: chosen(self.ui.template_id.get_untracked()).map(|id| id.to_string()),
                 target,
+                as_of: self.ui.as_of(),
             },
         )?;
         self.ui.question.set(String::new());
@@ -1519,6 +1543,11 @@ impl<S: StudioSource> AmeyaApp<S> {
         match message {
             Msg::Go(Area::Settings) => self.open_settings(self.ui.settings_page.get_untracked())?,
             Msg::Go(area) => {
+                if area == Area::Graph {
+                    self.ui.graph_center.set(None);
+                    self.ui.graph_moved.set(Default::default());
+                    self.ui.graph_viewport.set(None);
+                }
                 if area == Area::Audit {
                     self.ui.enter_audit();
                 }
@@ -1754,14 +1783,19 @@ impl<S: StudioSource> AmeyaApp<S> {
                 self.load_suggestions();
             }
             Msg::AcceptSuggestion(index) => self.accept_suggestion(index)?,
-            Msg::EditTrait(open) => {
-                self.ui.trait_form.set(TraitForm::default());
-                self.ui.trait_open.set(open);
-            }
-            Msg::SaveTrait => self.save_trait()?,
-            Msg::DeleteTrait(id) => {
-                self.studio()?.delete_trait_delta(&id)?;
+            Msg::EditChange(id) => self.edit_change(id.as_deref())?,
+            Msg::CloseChange => self.ui.change_open.set(false),
+            Msg::SaveChange => self.save_change()?,
+            Msg::DeleteChange(id) => self.delete_change(&id)?,
+            Msg::UndoEdit(edit) => {
+                self.studio()?.undo_edit(&edit)?;
                 self.load_library()?;
+                self.load_versions();
+            }
+            Msg::Arrange(event, slot) => {
+                self.studio()?.arrange_event(&event, &slot)?;
+                self.load_library()?;
+                self.load_versions();
             }
 
             Msg::Ask => self.ask()?,
@@ -1779,8 +1813,9 @@ impl<S: StudioSource> AmeyaApp<S> {
                 self.ui.area.set(Area::Assistant);
             }
             Msg::ShowInGraph(entity) => {
+                self.ui.graph_center.set(Some(entity.clone()));
+                self.ui.graph_moved.set(Default::default());
                 self.ui.graph_focus.set(Some(entity));
-                self.ui.graph_nearby.set(true);
                 self.ui.graph_viewport.set(None);
                 self.ui.area.set(Area::Graph);
             }
@@ -1936,7 +1971,6 @@ impl<S: StudioSource> AmeyaApp<S> {
             Area::Library => self.ui.panel.set(None),
             Area::Graph => {
                 self.ui.graph_focus.set(None);
-                self.ui.graph_nearby.set(false);
             }
             Area::Assistant => self.ui.job_id.set(None),
             Area::Settings => self.select_template(None),

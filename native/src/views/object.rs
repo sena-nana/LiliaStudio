@@ -2,10 +2,13 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use ameya_core::domain::{
-    axiom::{is_rumor, RUMOR},
-    object_ref::LINK_FIELDS,
-    relation::EntityRef,
+use ameya_core::{
+    domain::{
+        axiom::{is_rumor, RUMOR},
+        object_ref::LINK_FIELDS,
+        relation::EntityRef,
+    },
+    services::timeline::{Slot, Timeline},
 };
 use nana_ui::{
     code_editor::{RichTextEditor, RichTextEditorEvent},
@@ -13,8 +16,8 @@ use nana_ui::{
     platform::KeyInput,
     runtime::{
         view::{
-            column, computed, dynamic, each, group_block, node_ref, number_input, on_mount, row,
-            select, settings_row, text_input, when, widget, AnyView, El, IntoView, NodeRef,
+            button, column, computed, dynamic, each, group_block, node_ref, number_input, on_mount,
+            row, select, settings_row, text_input, when, widget, AnyView, El, IntoView, NodeRef,
             NumberInputElExt, SettingsRowElExt, StorePath, Writable,
         },
         Activate, Entity, FocusWithinChanged, Icons, LengthSpec, ListItem, NodeStyle,
@@ -22,22 +25,24 @@ use nana_ui::{
         Text, TextChanged,
     },
     theme::{TextWeight, TypeRole},
+    ButtonKind,
 };
 
 use super::{
-    captioned, experience, line_input, links::property_link, mentions, object_picker, property,
-    reading_column, relations, typed, untitled, Msg, TITLE_LINE,
+    captioned, event_choice, experience, line_input, links::property_link, mentions, object_picker,
+    property, reading_column, relations, typed, untitled, Msg, TITLE_LINE,
 };
 use crate::{
     forms::{
         AxiomFormStoreFields, CharacterFormStoreFields, EntryFormStoreFields, EventFormStoreFields,
         Forms, FormsStoreFields, ParticipantForm, ENTRY_STATUSES,
     },
-    ui::{parse_entity, send, title_of, EditorKey, Kind, Ui, Writing, TITLE},
+    ui::{parse_entity, send, slot_after, title_of, EditorKey, Kind, Ui, Writing, TITLE},
 };
 
 pub fn page(ui: Ui, kind: Kind) -> impl IntoView {
     reading_column((
+        moment_notice(ui, kind),
         heading(ui, kind),
         when(ui.details_open, move || {
             column()
@@ -81,13 +86,60 @@ pub fn writing(ui: Ui, field: &'static str, content: impl IntoView) -> El<Stack,
 
 // ---- 名称和现状 ----
 
+/// 角色和词条会随事件变化，事件和规则不会。
+pub fn follows_time(kind: Kind) -> bool {
+    matches!(kind, Kind::Character | Kind::Entry)
+}
+
+/// 看的不是现在时说明一句，并能回到现在。
+fn moment_notice(ui: Ui, kind: Kind) -> impl IntoView {
+    let title = computed(move || {
+        let event = Kind::Event.entity(&ui.as_of().filter(|_| follows_time(kind))?);
+        ui.library.with(|library| title_of(library, &event))
+    });
+    dynamic(title, move |title| {
+        let title = title.clone()?;
+        Some(
+            row()
+                .css(css! { width: 100%; padding: 0 theme(space-xxxl) theme(space-md) theme(space-xxxl); gap: theme(space-md); align-items: center; })
+                .children((
+                    typed(
+                        format!("正在看「{title}」之后的{}", super::path_title(ui)),
+                        TypeRole::CardTitle,
+                        SemanticColorRole::Accent,
+                    ),
+                    button("回到现在")
+                        .kind(ButtonKind::Ghost)
+                        .on(move |_: &Activate| ui.moment.set(Some("".into()))),
+                )),
+        )
+    })
+}
+
+/// 身份、状况、所在，和带来它们的事件。
+pub fn happened(ui: Ui, entity: &EntityRef, as_of: Option<&str>) -> Vec<(String, EntityRef)> {
+    ui.library.with(|library| {
+        Timeline::new(library)
+            .state(entity, as_of)
+            .summary()
+            .into_iter()
+            .map(|(text, from)| (text, Kind::Event.entity(&from.event.id)))
+            .collect()
+    })
+}
+
 fn heading(ui: Ui, kind: Kind) -> impl IntoView {
     let state = computed(move || {
         let current = ui.current();
-        ui.forms.with(|forms| {
-            ui.disputes
-                .with(|disputes| state(forms, kind, disputed(disputes, current.as_ref())))
-        })
+        let happened = current.as_ref().map_or_else(Vec::new, |current| {
+            happened(ui, current, ui.as_of().as_deref())
+        });
+        let base = ui.forms.with(|forms| {
+            ui.disputes.with(|disputes| {
+                state(forms, kind, disputed(disputes, current.as_ref()), &happened)
+            })
+        });
+        (base, happened)
     });
     column()
         .css(css! { width: 100%; padding: 0 theme(space-xxxl); gap: theme(space-md); align-items: flex-start; })
@@ -103,15 +155,41 @@ fn heading(ui: Ui, kind: Kind) -> impl IntoView {
                     typed(error, TypeRole::Meta, SemanticColorRole::Danger)
                 })
             }),
-            dynamic(state, move |state| {
-                (!state.is_empty()).then(|| {
-                    details_opener(
-                        state.clone(),
-                        typed(state.clone(), TypeRole::CardTitle, SemanticColorRole::Muted),
-                    )
-                })
+            dynamic(state, move |(base, happened)| {
+                let base = (!base.is_empty()).then(|| (base.clone(), Msg::ToggleDetails));
+                let happened = happened
+                    .iter()
+                    .map(|(text, event)| (text.clone(), Msg::Open(event.clone())));
+                let words: Vec<_> = base.into_iter().chain(happened).collect();
+                let last = words.len().checked_sub(1)?;
+                Some(
+                    row()
+                        .css(css! { width: 100%; flex-wrap: wrap; })
+                        .children(
+                            words
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, (text, message))| {
+                                    let end = if index == last { "。" } else { "，" };
+                                    word(format!("{text}{end}"), message).into_any()
+                                })
+                                .collect::<Vec<_>>(),
+                        ),
+                )
             }),
         ))
+}
+
+/// 现状里能点开的一段。
+fn word(text: String, message: Msg) -> impl IntoView {
+    widget(
+        ListItem::new("")
+            .accessible_name(text.clone())
+            .auto_height(true),
+    )
+    .css(css! { width: fit-content; padding: 0; border-radius: theme(radius-sm); })
+    .on_cx(send::<_, Activate>(message))
+    .children(typed(text, TypeRole::CardTitle, SemanticColorRole::Muted))
 }
 
 /// 点开后在下方展开属性。
@@ -218,8 +296,13 @@ pub fn disputed<'a>(
     disputes.get(&entity?.entity_id).map(String::as_str)
 }
 
-/// 用一句话写出现状，没有可说的就不显示。
-pub fn state(forms: &Forms, kind: Kind, disputed: Option<&str>) -> String {
+/// 用一句话写出现状里不随事件变化的部分，不带句号，没有可说的就为空。
+pub fn state(
+    forms: &Forms,
+    kind: Kind,
+    disputed: Option<&str>,
+    happened: &[(String, EntityRef)],
+) -> String {
     let joined = |parts: &[String]| {
         parts
             .iter()
@@ -228,14 +311,17 @@ pub fn state(forms: &Forms, kind: Kind, disputed: Option<&str>) -> String {
             .collect::<Vec<_>>()
             .join("，")
     };
-    let sentence = match kind {
+    match kind {
         Kind::Entry => match forms.entry.status.as_str() {
             "ready" => String::new(),
             "draft" => "还是草稿".into(),
             other => other.into(),
         },
         Kind::Character => {
-            let faction = forms.character.faction.trim();
+            // 身份里已经写了所属时不再重复。
+            let faction = Some(forms.character.faction.trim())
+                .filter(|faction| !happened.iter().any(|(text, _)| text.starts_with(faction)))
+                .unwrap_or_default();
             let aliases = forms.character.aliases.trim();
             joined(&[prefixed("属于", faction), prefixed("又叫", aliases)])
         }
@@ -258,11 +344,6 @@ pub fn state(forms: &Forms, kind: Kind, disputed: Option<&str>) -> String {
             };
             joined(&[prefixed("只适用于", &scope), doubt])
         }
-    };
-    if sentence.is_empty() {
-        sentence
-    } else {
-        format!("{sentence}。")
     }
 }
 
@@ -285,7 +366,8 @@ fn passage(ui: Ui, kind: Kind, name: &'static str) -> AnyView {
         (Kind::Character, "动机") => mentions::passage(ui, name, forms.character().motivations()),
         (Kind::Character, "目标") => mentions::passage(ui, name, forms.character().goals()),
         (Kind::Character, "恐惧") => mentions::passage(ui, name, forms.character().fears()),
-        (Kind::Character, _) => mentions::passage(ui, name, forms.character().appearance()),
+        (Kind::Character, "外貌") => mentions::passage(ui, name, forms.character().appearance()),
+        (Kind::Character, _) => mentions::passage(ui, name, forms.character().voice()),
         (Kind::Event, "经过") => mentions::passage(ui, name, forms.event().description()),
         (Kind::Event, _) => mentions::passage(ui, name, forms.event().outcome()),
         (Kind::Axiom, _) => mentions::passage(ui, name, forms.axiom().natural_language()),
@@ -347,7 +429,7 @@ fn details(ui: Ui, kind: Kind) -> AnyView {
                     ),
                     text(ui, "开始", "可选", form.start_label()),
                     text(ui, "结束", "可选", form.end_label()),
-                    number(ui, "时间线顺序", "数字越小越早", form.sort_key()),
+                    order(ui),
                     number(ui, "重要度", "1 到 5", form.importance()),
                     text(ui, "标签", "用逗号分隔", form.tags()),
                 )),
@@ -384,6 +466,16 @@ fn details(ui: Ui, kind: Kind) -> AnyView {
                         form.scope_location(),
                         form.links(),
                     ),
+                    own(
+                        ui,
+                        "从哪个事件开始",
+                        event_choice(ui, "从哪个事件开始", "一直如此", form.start()),
+                    ),
+                    own(
+                        ui,
+                        "到哪个事件为止",
+                        event_choice(ui, "到哪个事件为止", "没有结束", form.end()),
+                    ),
                     own(ui, "确定度", certainty(ui)),
                     text(ui, "标签", "用逗号分隔", form.tags()),
                 )),
@@ -391,6 +483,66 @@ fn details(ui: Ui, kind: Kind) -> AnyView {
                 .into_any()
         }
     }
+}
+
+/// 排在哪个事件之后；还没保存的事件先放在最后。
+fn order(ui: Ui) -> impl IntoView {
+    const FIRST: &str = "first";
+    const UNDATED: &str = "undated";
+    let current = computed(move || ui.current().map(|current| current.entity_id));
+    when(
+        move || current.with(Option::is_some),
+        move || {
+            property(
+                "先后",
+                select()
+                    .label(Some(Arc::from("先后")))
+                    .width(Some(LengthSpec::Fill))
+                    .options(move || {
+                        let current = current.get().unwrap_or_default();
+                        ui.library.with(|library| {
+                            let timeline = Timeline::new(library);
+                            let others = timeline
+                                .events()
+                                .iter()
+                                .filter(|event| event.id != current)
+                                .map(|event| {
+                                    let label = format!("在「{}」之后", event.title);
+                                    SelectOption::new(event.id.clone(), label)
+                                });
+                            let mut options = vec![
+                                SelectOption::new(UNDATED, "还没排时间"),
+                                SelectOption::new(FIRST, "最早"),
+                            ];
+                            options.extend(others);
+                            options
+                        })
+                    })
+                    .value(move || {
+                        let current = current.get().unwrap_or_default();
+                        ui.library.with(|library| {
+                            let timeline = Timeline::new(library);
+                            Some(match timeline.position(&current) {
+                                None => UNDATED.into(),
+                                Some(0) => FIRST.into(),
+                                Some(position) => {
+                                    Arc::from(timeline.events()[position - 1].id.as_str())
+                                }
+                            })
+                        })
+                    })
+                    .on_cx(move |_, event: &SelectChanged, cx| {
+                        let current = current.get().unwrap_or_default();
+                        let slot = ui.library.with(|library| match &*event.value {
+                            UNDATED => Slot::Undated,
+                            FIRST => slot_after(library, &current, None),
+                            previous => slot_after(library, &current, Some(previous)),
+                        });
+                        cx.dispatch_program_all(Msg::Arrange(current, slot));
+                    }),
+            )
+        },
+    )
 }
 
 fn certainty(ui: Ui) -> impl IntoView {

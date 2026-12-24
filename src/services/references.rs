@@ -8,6 +8,7 @@ use crate::domain::{
         text_columns, FieldLink, LinkField, ObjectRefRepository, LINK_FIELDS, MENTION_FIELD,
     },
     relation::EntityRef,
+    state_change::StateChangeRepository,
 };
 
 use super::search::load_entity_title;
@@ -25,10 +26,13 @@ pub fn sync_object(connection: &Connection, entity: &EntityRef) -> rusqlite::Res
             write_target_title(connection, &reference.source, &reference.field, entity)?;
         }
     }
+    if let Some(title) = load_entity_title(connection, &entity.entity_type, &entity.entity_id)? {
+        StateChangeRepository::new(connection).rename_target(entity, &title)?;
+    }
     Ok(())
 }
 
-/// 正文、字段或参与者里用到 `target` 的对象，不重复。
+/// 正文、字段、参与者、变化或规则的起止里用到 `target` 的对象，不重复。
 pub fn referring_objects(
     connection: &Connection,
     target: &EntityRef,
@@ -38,7 +42,13 @@ pub fn referring_objects(
          WHERE target_type = ?1 AND target_id = ?2
          UNION
          SELECT 'event', event_id FROM event_participants
-         WHERE entity_type = ?1 AND entity_id = ?2",
+         WHERE entity_type = ?1 AND entity_id = ?2
+         UNION
+         SELECT 'event', event_id FROM state_changes
+         WHERE (entity_type = ?1 AND entity_id = ?2) OR (target_type = ?1 AND target_id = ?2)
+         UNION
+         SELECT 'axiom', id FROM axioms
+         WHERE ?1 = 'event' AND (start_event_id = ?2 OR end_event_id = ?2)",
     )?;
     let sources = statement
         .query_map(params![target.entity_type, target.entity_id], |row| {

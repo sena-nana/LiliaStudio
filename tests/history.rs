@@ -102,6 +102,7 @@ impl Fixture {
             description: event.description,
             time_label: event.time_label,
             sort_key: event.sort_key,
+            undated: false,
             start_label: event.start_label,
             end_label: event.end_label,
             location: event.location,

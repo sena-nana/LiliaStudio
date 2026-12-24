@@ -5,13 +5,13 @@ use std::sync::Arc;
 use nana_ui::{
     css, icons_tabler as tabler,
     runtime::{
-        view::{action_menu_item, computed, divider, dynamic, each, row, widget, IntoView},
+        view::{action_menu_item, computed, divider, dynamic, each, row, when, widget, IntoView},
         ActionMenu, Activate, Icon, IconButton,
     },
     ButtonKind,
 };
 
-use super::{switcher, tab, untitled, Msg};
+use super::{object, switcher, tab, untitled, Msg};
 use crate::{
     forms::Forms,
     ui::{send, Area, AssistantTab, Kind, Panel, Ui},
@@ -126,12 +126,20 @@ fn object_tools(ui: Ui, kind: Kind, entity: Option<EntityRef>) -> impl IntoView 
         })
     });
     let about = entity.map(|entity| {
-        let change = (kind == Kind::Character)
-            .then(|| action_menu_item("记录变化").on_cx(send::<_, Activate>(Msg::EditTrait(true))));
+        // 看的是从前时，关系和经历只读。
+        let editable = move || !(object::follows_time(kind) && ui.as_of().is_some());
         (
-            action_menu_item("添加关系").on_cx(send::<_, Activate>(Msg::EditRelation(None))),
-            change,
-            divider(),
+            when(editable, move || {
+                (
+                    action_menu_item("添加关系")
+                        .on_cx(send::<_, Activate>(Msg::EditRelation(None))),
+                    (kind != Kind::Axiom).then(|| {
+                        action_menu_item("记录变化")
+                            .on_cx(send::<_, Activate>(Msg::EditChange(None)))
+                    }),
+                    divider(),
+                )
+            }),
             action_menu_item("在图谱中查看").on_cx(send::<_, Activate>(Msg::ShowInGraph(entity))),
             action_menu_item("删除").on_cx(send::<_, Activate>(Msg::Delete)),
         )
@@ -139,6 +147,7 @@ fn object_tools(ui: Ui, kind: Kind, entity: Option<EntityRef>) -> impl IntoView 
     row()
         .css(css! { gap: theme(space-xxs); align-items: center; })
         .children((
+            object::follows_time(kind).then(|| super::as_of(ui)),
             docks,
             widget(
                 ActionMenu::new()

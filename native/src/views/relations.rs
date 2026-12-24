@@ -3,8 +3,11 @@
 use std::sync::Arc;
 
 use ameya_core::{
-    domain::relation::{EntityRef, Relation},
-    services::relation_workspace::relation_type_presets,
+    domain::relation::{EntityRef, EventSpan, Relation},
+    services::{
+        library::LibraryProjectSnapshot, relation_workspace::relation_type_presets,
+        timeline::Timeline,
+    },
 };
 use nana_ui::{
     css, icons_tabler as tabler,
@@ -19,12 +22,12 @@ use nana_ui::{
 };
 
 use super::{
-    captioned, field, form_block, line, line_field, line_input, linked, object_picker, primary,
-    quiet, reading_section, row_action, tool, Msg,
+    captioned, event_field, field, form_block, line, line_field, line_input, linked, object_picker,
+    primary, quiet, reading_section, row_action, tool, Msg,
 };
 use crate::{
     forms::RelationFormStoreFields,
-    ui::{entity_key, parse_entity, title_of, Ui},
+    ui::{entity_key, parse_entity, title_of, Kind, Ui},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -36,23 +39,30 @@ struct LinkRow {
 }
 
 fn links(ui: Ui, current: &EntityRef) -> Vec<LinkRow> {
+    let as_of = ui.as_of();
     ui.library.with(|library| {
+        let timeline = Timeline::new(library);
         let title =
             |entity: &EntityRef| title_of(library, entity).unwrap_or_else(|| "已删除的对象".into());
         library
             .relations
             .iter()
+            .filter(|relation| as_of.is_none() || timeline.holds(&relation.span, as_of.as_deref()))
             .filter_map(|relation| {
                 let other = other_end(relation, current)?;
                 Some(LinkRow {
                     relation: relation.id.clone(),
                     other: other.clone(),
                     title: title(other),
-                    text: sentence(
-                        relation,
-                        &title(&relation.source),
-                        &title(&relation.target),
-                        &title(other),
+                    text: format!(
+                        "{}{}",
+                        sentence(
+                            relation,
+                            &title(&relation.source),
+                            &title(&relation.target),
+                            &title(other),
+                        ),
+                        span(library, &relation.span)
                     ),
                 })
             })
@@ -65,6 +75,30 @@ fn other_end<'a>(relation: &'a Relation, current: &EntityRef) -> Option<&'a Enti
         Some(&relation.target)
     } else {
         (relation.target == *current).then_some(&relation.source)
+    }
+}
+
+/// 起止写成一句话，不限时为空。
+fn span(library: &LibraryProjectSnapshot, span: &EventSpan) -> String {
+    let [start, end] = [&span.start_event_id, &span.end_event_id].map(|id| {
+        let title = title_of(library, &Kind::Event.entity(id.as_deref()?))?;
+        Some(format!("「{title}」"))
+    });
+    match (start, end) {
+        (Some(start), Some(end)) => format!("从{start}开始，到{end}为止。"),
+        (Some(start), None) => format!("从{start}开始。"),
+        (None, Some(end)) => format!("到{end}为止。"),
+        (None, None) => String::new(),
+    }
+}
+
+/// 不从某一端看，两端的名称都写出来。
+pub fn told(relation: &Relation, source: &str, target: &str) -> String {
+    let kind = &relation.relation_type;
+    if relation.directed {
+        format!("{source}{kind}{target}。")
+    } else {
+        format!("{source}与{target}是{kind}。")
     }
 }
 
@@ -110,6 +144,7 @@ fn list(ui: Ui, current: EntityRef) -> impl IntoView {
             .then(|| ui.relation.id().get())
             .flatten()
     });
+    let editable = move || ui.as_of().is_none();
     let creating = move || ui.relation_open.get() && ui.relation.id().with(Option::is_none);
     when(
         move || !rows.with(Vec::is_empty) || creating(),
@@ -117,19 +152,23 @@ fn list(ui: Ui, current: EntityRef) -> impl IntoView {
             let (for_rows, for_new) = (current.clone(), current.clone());
             reading_section(
                 "关系",
-                tool(Icons::Add, "添加关系", Msg::EditRelation(None)),
+                when(editable, || {
+                    tool(Icons::Add, "添加关系", Msg::EditRelation(None))
+                }),
                 (
                     each(rows, LinkRow::clone, move |link| {
                         let id = link.relation.clone();
                         let current = for_rows.clone();
-                        let tools = (
-                            tool(
-                                tabler::PENCIL,
-                                "编辑关系",
-                                Msg::EditRelation(Some(id.clone())),
-                            ),
-                            tool(Icons::Close, "删除关系", Msg::DeleteRelation(id.clone())),
-                        );
+                        let tools = editable().then(|| {
+                            (
+                                tool(
+                                    tabler::PENCIL,
+                                    "编辑关系",
+                                    Msg::EditRelation(Some(id.clone())),
+                                ),
+                                tool(Icons::Close, "删除关系", Msg::DeleteRelation(id.clone())),
+                            )
+                        });
                         let content = linked(&link.text, &link.title);
                         column().css(css! { width: 100%; }).children((
                             line(link.title, content, tools, Msg::Open(link.other)),
@@ -141,8 +180,8 @@ fn list(ui: Ui, current: EntityRef) -> impl IntoView {
                     }),
                     when(creating, move || {
                         (
-                            relation_form(ui, for_new.clone()),
                             suggestions(ui, for_new.clone()),
+                            relation_form(ui, for_new.clone()),
                         )
                     }),
                 ),
@@ -212,6 +251,16 @@ fn relation_form(ui: Ui, current: EntityRef) -> impl IntoView {
                     )),
             ),
             line_field("描述", "可选，说明这段关系", form.description()),
+            row()
+                .css(css! { gap: theme(space-md); width: 100%; })
+                .children((
+                    column()
+                        .css(css! { flex-grow: 1; flex-basis: 0; min-width: 0; })
+                        .children(event_field(ui, "从哪个事件开始", "一直如此", form.start())),
+                    column()
+                        .css(css! { flex-grow: 1; flex-basis: 0; min-width: 0; })
+                        .children(event_field(ui, "到哪个事件为止", "没有结束", form.end())),
+                )),
             settings_row("有方向").control(switch("").model(form.directed())),
             segmented()
                 .label(Some(Arc::from("方向")))

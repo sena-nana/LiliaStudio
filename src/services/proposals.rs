@@ -43,6 +43,7 @@ const APPEARANCE: &[&str] = &["外貌", "外观", "外形", "形象", "长相"];
 const GOALS: &[&str] = &["目标", "目的", "愿望"];
 const MOTIVATIONS: &[&str] = &["动机"];
 const FEARS: &[&str] = &["恐惧", "害怕"];
+const VOICE: &[&str] = &["语气", "说话方式", "口吻"];
 const DESCRIPTION: &[&str] = &["经过", "过程", "起因", "描述"];
 const OUTCOME: &[&str] = &["结果", "结局", "影响", "后果"];
 /// 只说明写的是同一个对象的某一面，没有对应的字段。
@@ -175,6 +176,7 @@ fn describes_one(section: &Section) -> bool {
             GOALS,
             MOTIVATIONS,
             FEARS,
+            VOICE,
             DESCRIPTION,
             OUTCOME,
             OTHER_FACETS,
@@ -647,6 +649,7 @@ fn object_content(project_id: &str, content: &ProposalContent) -> ObjectContent 
                 goals: document(take_facet(&mut blocks, GOALS)),
                 motivations: document(take_facet(&mut blocks, MOTIVATIONS)),
                 fears: document(take_facet(&mut blocks, FEARS)),
+                voice: document(take_facet(&mut blocks, VOICE)),
                 summary: document(leading(blocks, SUMMARY)),
                 faction: faction.unwrap_or_else(|| content.faction.clone()),
                 tags,
@@ -661,7 +664,8 @@ fn object_content(project_id: &str, content: &ProposalContent) -> ObjectContent 
                 EventDraft {
                     project_id,
                     title: name,
-                    sort_key: year(&time_label),
+                    sort_key: year(&time_label).unwrap_or_default(),
+                    undated: year(&time_label).is_none(),
                     outcome: document(take_facet(&mut blocks, OUTCOME)),
                     description: document(leading(blocks, DESCRIPTION)),
                     time_label,
@@ -671,6 +675,7 @@ fn object_content(project_id: &str, content: &ProposalContent) -> ObjectContent 
                     importance: DEFAULT_IMPORTANCE,
                     tags,
                 },
+                Vec::new(),
                 Vec::new(),
             )
         }
@@ -740,15 +745,17 @@ fn merge(current: &mut ObjectContent, added: ObjectContent) {
             append(&mut current.goals, &added.goals);
             append(&mut current.motivations, &added.motivations);
             append(&mut current.fears, &added.fears);
+            append(&mut current.voice, &added.voice);
             fill(&mut current.faction, added.faction);
             union(&mut current.aliases, added.aliases);
             union(&mut current.tags, added.tags);
         }
-        (ObjectContent::Event(current, _), ObjectContent::Event(added, _)) => {
+        (ObjectContent::Event(current, ..), ObjectContent::Event(added, ..)) => {
             append(&mut current.description, &added.description);
             append(&mut current.outcome, &added.outcome);
-            if current.time_label.trim().is_empty() && current.sort_key == 0 {
+            if current.undated && !added.undated {
                 current.sort_key = added.sort_key;
+                current.undated = false;
             }
             fill(&mut current.time_label, added.time_label);
             fill(&mut current.location, added.location);
@@ -846,8 +853,8 @@ fn list(value: &str) -> Vec<String> {
         .collect()
 }
 
-/// `第三纪 213 年秋` 里的 213；没有年份时为 0。
-fn year(label: &str) -> i64 {
+/// `第三纪 213 年秋` 里的 213；没有年份时为空。
+fn year(label: &str) -> Option<i64> {
     label
         .split('年')
         .next()
@@ -861,7 +868,6 @@ fn year(label: &str) -> i64 {
                 .collect();
             digits.chars().rev().collect::<String>().parse().ok()
         })
-        .unwrap_or_default()
 }
 
 fn blocks_of(body: &str) -> Vec<Value> {
@@ -970,9 +976,9 @@ mod tests {
 
     #[test]
     fn a_year_orders_the_event() {
-        assert_eq!(year("第三纪 213 年秋"), 213);
-        assert_eq!(year("213年"), 213);
-        assert_eq!(year("去年"), 0);
-        assert_eq!(year("213"), 0);
+        assert_eq!(year("第三纪 213 年秋"), Some(213));
+        assert_eq!(year("213年"), Some(213));
+        assert_eq!(year("去年"), None);
+        assert_eq!(year("213"), None);
     }
 }

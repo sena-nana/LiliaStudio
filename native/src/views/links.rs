@@ -14,8 +14,8 @@ use nana_ui::{
     },
 };
 
-use super::{list_row, object::writing, property, tool, Msg};
-use crate::ui::{matching, title_of, Ui};
+use super::{field as form_field, list_row, object::writing, property, tool, Msg};
+use crate::ui::{matching, title_of, Kind, Ui};
 
 const ROWS: usize = 3;
 
@@ -117,4 +117,48 @@ pub fn property_link(
                 )),
         ),
     )
+}
+
+/// 表单里可以写文字，也可以选一个已有对象的一项。
+pub fn link_input(
+    ui: Ui,
+    label: &'static str,
+    placeholder: &'static str,
+    kinds: &'static [Kind],
+    value: impl StorePath<Value = String>,
+    target: impl StorePath<Value = Option<EntityRef>>,
+) -> impl IntoView {
+    let typed = signal(false);
+    let found = computed(move || {
+        let query = value.get().trim().to_lowercase();
+        if query.is_empty() || !typed.get() || target.with(Option::is_some) {
+            return Vec::new();
+        }
+        let mut found = matching(ui, &query, None);
+        found.retain(|row| kinds.contains(&row.kind));
+        found.truncate(ROWS);
+        found
+    });
+    let input = text_input()
+        .label(Some(Arc::from(label)))
+        .placeholder(Arc::from(placeholder))
+        .width(Some(LengthSpec::Fill))
+        .value(move || value.get())
+        .on(move |event: &TextChanged| {
+            typed.set(true);
+            value.set(event.value.to_string());
+            target.set(None);
+        });
+    column()
+        .css(css! { width: 100%; gap: theme(space-xxs); })
+        .children((
+            form_field(label, input),
+            each(found, Clone::clone, move |row| {
+                let (entity, title) = (row.entity, row.title.clone());
+                list_row(row.title).on(move |_: &Activate| {
+                    value.set(title.clone());
+                    target.set(Some(entity.clone()));
+                })
+            }),
+        ))
 }

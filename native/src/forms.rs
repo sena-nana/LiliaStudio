@@ -9,7 +9,8 @@ use ameya_core::{
         entry::{Entry, EntryDraft},
         event::{Event, EventDraft, EventParticipant, EventParticipantDraft},
         object_ref::FieldLink,
-        relation::{EntityRef, Relation, RelationDraft},
+        relation::{EntityRef, EventSpan, Relation, RelationDraft},
+        state_change::{ChangeKind, StateChange},
     },
 };
 use nana_ui::runtime::rich::RichText;
@@ -73,7 +74,7 @@ impl Forms {
             },
             character: CharacterForm::default(),
             event: EventForm {
-                sort_key: next_sort_key as f64,
+                sort_key: next_sort_key,
                 importance: 3.0,
                 ..EventForm::default()
             },
@@ -94,6 +95,7 @@ impl Forms {
                 ("目标", &self.character.goals),
                 ("恐惧", &self.character.fears),
                 ("外貌", &self.character.appearance),
+                ("语气", &self.character.voice),
             ],
             Kind::Event => vec![
                 ("经过", &self.event.description),
@@ -112,6 +114,7 @@ impl Forms {
         self.character.goals = written.character.goals;
         self.character.fears = written.character.fears;
         self.character.appearance = written.character.appearance;
+        self.character.voice = written.character.voice;
         self.event.description = written.event.description;
         self.event.outcome = written.event.outcome;
         self.axiom.natural_language = written.axiom.natural_language;
@@ -185,6 +188,7 @@ pub struct CharacterForm {
     pub goals: RichText,
     pub motivations: RichText,
     pub fears: RichText,
+    pub voice: RichText,
 }
 
 impl CharacterForm {
@@ -200,6 +204,7 @@ impl CharacterForm {
             goals: tiptap_to_rich(&character.goals),
             motivations: tiptap_to_rich(&character.motivations),
             fears: tiptap_to_rich(&character.fears),
+            voice: tiptap_to_rich(&character.voice),
         }
     }
 
@@ -213,6 +218,7 @@ impl CharacterForm {
             goals: document(&self.goals, original.map(|item| &item.goals)),
             motivations: document(&self.motivations, original.map(|item| &item.motivations)),
             fears: document(&self.fears, original.map(|item| &item.fears)),
+            voice: document(&self.voice, original.map(|item| &item.voice)),
             faction: self.faction.trim().into(),
             tags: split_list(&self.tags),
         }
@@ -223,7 +229,8 @@ impl CharacterForm {
 pub struct EventForm {
     pub title: String,
     pub time_label: String,
-    pub sort_key: f64,
+    /// 新事件的位置；保存后在时间线上调整，见 `Msg::Arrange`。
+    pub sort_key: i64,
     pub start_label: String,
     pub end_label: String,
     pub location: String,
@@ -247,7 +254,7 @@ impl EventForm {
             links,
             title: event.title.clone(),
             time_label: event.time_label.clone(),
-            sort_key: event.sort_key as f64,
+            sort_key: event.sort_key,
             start_label: event.start_label.clone(),
             end_label: event.end_label.clone(),
             location: event.location.clone(),
@@ -274,12 +281,16 @@ impl EventForm {
         project_id: &str,
         original: Option<&Event>,
     ) -> (EventDraft, Vec<EventParticipantDraft>) {
+        let (sort_key, undated) = original.map_or((self.sort_key, false), |event| {
+            (event.sort_key, event.undated)
+        });
         let draft = EventDraft {
             project_id: project_id.into(),
             title: self.title.clone(),
             description: document(&self.description, original.map(|item| &item.description)),
             time_label: self.time_label.trim().into(),
-            sort_key: self.sort_key.round() as i64,
+            sort_key,
+            undated,
             start_label: self.start_label.trim().into(),
             end_label: self.end_label.trim().into(),
             location: self.location.trim().into(),
@@ -307,6 +318,8 @@ pub struct AxiomForm {
     pub object: String,
     pub scope_time: String,
     pub scope_location: String,
+    pub start: Option<String>,
+    pub end: Option<String>,
     pub links: Vec<FieldLink>,
     pub certainty: f64,
     pub natural_language: RichText,
@@ -322,6 +335,8 @@ impl AxiomForm {
             object: axiom.object.clone(),
             scope_time: axiom.scope_time.clone(),
             scope_location: axiom.scope_location.clone(),
+            start: axiom.span.start_event_id.clone(),
+            end: axiom.span.end_event_id.clone(),
             certainty: axiom.certainty,
             natural_language: tiptap_to_rich(&axiom.natural_language),
             tags: join_list(&axiom.tags),
@@ -336,6 +351,10 @@ impl AxiomForm {
             object: self.object.trim().into(),
             scope_time: self.scope_time.trim().into(),
             scope_location: self.scope_location.trim().into(),
+            span: EventSpan {
+                start_event_id: self.start.clone(),
+                end_event_id: self.end.clone(),
+            },
             certainty: self.certainty.clamp(0.0, 1.0),
             source_entity_type: original.and_then(|axiom| axiom.source_entity_type.clone()),
             source_entity_id: original.and_then(|axiom| axiom.source_entity_id.clone()),
@@ -358,6 +377,8 @@ pub struct RelationForm {
     pub description: String,
     pub directed: bool,
     pub confidence: f64,
+    pub start: Option<String>,
+    pub end: Option<String>,
 }
 
 impl RelationForm {
@@ -384,6 +405,8 @@ impl RelationForm {
             description: relation.description.clone(),
             directed: relation.directed,
             confidence: relation.confidence,
+            start: relation.span.start_event_id.clone(),
+            end: relation.span.end_event_id.clone(),
         }
     }
 
@@ -402,16 +425,73 @@ impl RelationForm {
             description: self.description.trim().into(),
             confidence: self.confidence.clamp(0.0, 1.0),
             directed: self.directed,
+            span: EventSpan {
+                start_event_id: self.start.clone(),
+                end_event_id: self.end.clone(),
+            },
         })
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Store)]
-pub struct TraitForm {
-    pub event_id: Option<String>,
-    pub trait_name: String,
-    pub delta: f64,
-    pub reason: String,
+/// 一条变化。在事件里填写时选“谁”，在其他对象里填写时选“哪个事件”。
+#[derive(Debug, Clone, PartialEq, Store)]
+pub struct ChangeForm {
+    pub id: String,
+    pub event: Option<String>,
+    pub entity: Option<EntityRef>,
+    pub kind: ChangeKind,
+    pub key: String,
+    pub value: String,
+    pub target: Option<EntityRef>,
+    pub note: String,
+}
+
+impl ChangeForm {
+    /// `event` 或 `entity` 来自正在看的对象。
+    pub fn blank(current: &EntityRef) -> Self {
+        let is_event = Kind::of(current) == Some(Kind::Event);
+        Self {
+            id: String::new(),
+            event: is_event.then(|| current.entity_id.clone()),
+            entity: (!is_event).then(|| current.clone()),
+            kind: ChangeKind::Condition,
+            key: String::new(),
+            value: String::new(),
+            target: None,
+            note: String::new(),
+        }
+    }
+
+    pub fn load(change: &StateChange) -> Self {
+        Self {
+            id: change.id.clone(),
+            event: Some(change.event_id.clone()),
+            entity: Some(change.entity.clone()),
+            kind: change.kind,
+            key: change.key.clone(),
+            value: change.value.clone(),
+            target: change.target.clone(),
+            note: change.note.clone(),
+        }
+    }
+
+    pub fn change(self) -> Result<StateChange, String> {
+        let keyed = matches!(self.kind, ChangeKind::Role | ChangeKind::Trait);
+        Ok(StateChange {
+            id: self.id,
+            event_id: self.event.ok_or("请选择是哪个事件")?,
+            entity: self.entity.ok_or("请选择是谁变了")?,
+            kind: self.kind,
+            key: if keyed {
+                self.key.trim().into()
+            } else {
+                String::new()
+            },
+            value: self.value.trim().into(),
+            target: self.target.filter(|_| self.kind.has_target()),
+            note: self.note.trim().into(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Store)]
@@ -598,6 +678,7 @@ mod tests {
             description: String::new(),
             confidence: 0.5,
             directed: true,
+            span: EventSpan::default(),
             created_at: String::new(),
             updated_at: String::new(),
             deleted_at: None,

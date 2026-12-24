@@ -7,10 +7,10 @@ use crate::{
         axiom::{is_rumor, Axiom},
         entry_rich_text::entry_rich_text_to_plain_text,
         object_ref::{LinkField, ObjectRef, MENTION_FIELD},
-        relation::EntityRef,
+        relation::{EntityRef, EventSpan},
     },
     logic::conflict::{Fact, Term},
-    services::library::LibraryProjectSnapshot,
+    services::{library::LibraryProjectSnapshot, timeline::Timeline},
 };
 
 /// 一段说明里最多列出几处。
@@ -68,7 +68,10 @@ pub struct Verdict {
 pub fn audit_snapshot(snapshot: &LibraryProjectSnapshot) -> Vec<AuditIssue> {
     let titles = entity_titles(snapshot);
     let mut issues = Vec::new();
+    let timeline = Timeline::new(snapshot);
     rule_conflicts(snapshot, &mut issues);
+    acts_after_death(snapshot, &timeline, &titles, &mut issues);
+    reversed_spans(snapshot, &timeline, &titles, &mut issues);
     deleted_objects_in_use(snapshot, &titles, &mut issues);
     shared_names(snapshot, &mut issues);
     linkable_fields(snapshot, &titles, &mut issues);
@@ -161,6 +164,7 @@ fn contradictions(snapshot: &LibraryProjectSnapshot) -> Vec<[&Axiom; 2]> {
             )
         })
         .collect();
+    let timeline = Timeline::new(snapshot);
     let mut rules: Vec<_> = snapshot
         .axioms
         .iter()
@@ -175,6 +179,7 @@ fn contradictions(snapshot: &LibraryProjectSnapshot) -> Vec<[&Axiom; 2]> {
                 object: term("object", &axiom.object),
                 scope_time: &axiom.scope_time,
                 scope_location: term("scope_location", &axiom.scope_location),
+                range: timeline.range(&axiom.span),
             };
             (axiom, fact)
         })
@@ -267,12 +272,154 @@ fn rule_conflicts(snapshot: &LibraryProjectSnapshot, issues: &mut Vec<AuditIssue
                             rule.scope_location.trim(),
                             &written[index],
                         ]
+                        .into_iter()
+                        .chain(
+                            [&rule.span.start_event_id, &rule.span.end_event_id]
+                                .into_iter()
+                                .flatten()
+                                .map(String::as_str),
+                        )
+                        .collect::<Vec<_>>()
                         .join("\n")
                     })
                     .join("\n\n"),
             ),
             kept: None,
         });
+    }
+}
+
+/// 去世之后又参与事件；同一事件里复生的不算。
+fn acts_after_death(
+    snapshot: &LibraryProjectSnapshot,
+    timeline: &Timeline<'_>,
+    titles: &Titles,
+    issues: &mut Vec<AuditIssue>,
+) {
+    let mut seen = HashSet::new();
+    for participant in &snapshot.participants {
+        let entity = target(&participant.entity_type, &participant.entity_id, "").entity;
+        let Some(position) = timeline.position(&participant.event_id) else {
+            continue;
+        };
+        let Some(name) = titles.get(&(entity.entity_type.clone(), entity.entity_id.clone())) else {
+            continue;
+        };
+        let Some(before) = position
+            .checked_sub(1)
+            .map(|position| timeline.events()[position])
+        else {
+            continue;
+        };
+        let died = timeline.state(&entity, Some(&before.id));
+        let still_dead = timeline
+            .state(&entity, Some(&participant.event_id))
+            .is_dead();
+        let Some(death) = died.condition.filter(|_| died.is_dead() && still_dead) else {
+            continue;
+        };
+        if !seen.insert((entity.entity_id.clone(), &participant.event_id)) {
+            continue;
+        }
+        let event = timeline.events()[position];
+        issues.push(AuditIssue {
+            key: group_key(
+                "after-death",
+                [participant.event_id.clone(), entity.entity_id.clone()],
+            ),
+            severity: AuditSeverity::Conflict,
+            title: format!("{name}已经去世，又出现在「{}」", event.title),
+            detail: format!(
+                "{name}在「{}」里{}，「{}」排在这之后。如果又活了过来，可以在中间的事件里记一条状况变化。",
+                death.event.title,
+                death.change.value.trim(),
+                event.title
+            ),
+            targets: vec![
+                AuditTarget {
+                    entity: entity.clone(),
+                    title: name.clone(),
+                },
+                target("event", &death.event.id, &death.event.title),
+                target("event", &event.id, &event.title),
+            ],
+            remedy: Remedy::Edit,
+            fingerprint: Some(
+                [
+                    death.change.value.trim(),
+                    &death.event.id,
+                    participant.role.trim(),
+                ]
+                .join("\n"),
+            ),
+            kept: None,
+        });
+    }
+}
+
+/// 关系或规则结束得比开始还早。
+fn reversed_spans(
+    snapshot: &LibraryProjectSnapshot,
+    timeline: &Timeline<'_>,
+    titles: &Titles,
+    issues: &mut Vec<AuditIssue>,
+) {
+    let mut check = |id: &str, span: &EventSpan, what: String, owners: Vec<AuditTarget>| {
+        let (Some(start), Some(end)) = timeline.range(span) else {
+            return;
+        };
+        if start < end {
+            return;
+        }
+        let [start, end] = [start, end].map(|position| timeline.events()[position]);
+        let title = if start.id == end.id {
+            format!("{what}在同一个事件里开始又结束")
+        } else {
+            format!("{what}结束得比开始还早")
+        };
+        issues.push(AuditIssue {
+            key: format!("span:{id}"),
+            severity: AuditSeverity::Conflict,
+            title,
+            detail: format!(
+                "写着从「{}」开始，到「{}」为止。可以改起止的事件，或者调整事件的先后。",
+                start.title, end.title
+            ),
+            targets: owners
+                .into_iter()
+                .chain([
+                    target("event", &start.id, &start.title),
+                    target("event", &end.id, &end.title),
+                ])
+                .collect(),
+            remedy: Remedy::Edit,
+            fingerprint: None,
+            kept: None,
+        });
+    };
+    for relation in &snapshot.relations {
+        let [source, other] = [&relation.source, &relation.target]
+            .map(|end| titles.get(&(end.entity_type.clone(), end.entity_id.clone())));
+        if let (Some(source), Some(other)) = (source, other) {
+            check(
+                &relation.id,
+                &relation.span,
+                format!("{source}和{other}的关系“{}”", relation.relation_type),
+                vec![AuditTarget {
+                    entity: relation.source.clone(),
+                    title: source.clone(),
+                }],
+            );
+        }
+    }
+    for rule in &snapshot.axioms {
+        let statement = statement(rule);
+        check(
+            &rule.id,
+            &rule.span,
+            format!("规则“{statement}”"),
+            vec![target("axiom", &rule.id, &statement)],
+        );
     }
 }
 
@@ -324,6 +471,33 @@ fn deleted_objects_in_use(
             });
         }
     }
+    for change in &snapshot.changes {
+        let event = target("event", &change.event_id, "").entity;
+        for missing in std::iter::once(&change.entity).chain(&change.target) {
+            add(missing, &event, &|title| format!("「{title}」带来的变化"));
+        }
+    }
+    let relations = snapshot
+        .relations
+        .iter()
+        .map(|relation| (&relation.source, &relation.span, "一条关系"));
+    let rules: Vec<_> = snapshot
+        .axioms
+        .iter()
+        .map(|rule| (target("axiom", &rule.id, "").entity, &rule.span))
+        .collect();
+    let rules = rules.iter().map(|(rule, span)| (rule, *span, "规则"));
+    for (user, span, what) in relations.chain(rules) {
+        for id in [&span.start_event_id, &span.end_event_id]
+            .into_iter()
+            .flatten()
+        {
+            let missing = target("event", id, "").entity;
+            add(&missing, user, &|title| {
+                format!("「{title}」{what}的起止事件")
+            });
+        }
+    }
     for deleted in &snapshot.deleted {
         let EntityRef {
             entity_type,
@@ -352,7 +526,9 @@ fn deleted_objects_in_use(
             key: format!("deleted:{entity_id}"),
             severity: AuditSeverity::Warning,
             title: format!("「{}」已经删除，还有地方用到", deleted.title),
-            detail: format!("用到的有{listed}{more}。去掉引用后文字会留下，关系和参与记录会移除。"),
+            detail: format!(
+                "用到的有{listed}{more}。去掉引用后文字会留下，关系、参与和变化会移除。"
+            ),
             targets,
             remedy: Remedy::Deleted {
                 entity: deleted.entity.clone(),
@@ -600,6 +776,13 @@ fn isolated_objects(
         linked.insert((
             participant.entity_type.clone(),
             participant.entity_id.clone(),
+        ));
+    }
+    for change in &snapshot.changes {
+        linked.insert(("event".into(), change.event_id.clone()));
+        linked.insert((
+            change.entity.entity_type.clone(),
+            change.entity.entity_id.clone(),
         ));
     }
     let objects = snapshot

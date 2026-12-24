@@ -70,6 +70,7 @@ fn character(name: &str, project: &str) -> CharacterDraft {
         goals: "目标".into(),
         motivations: String::new(),
         fears: String::new(),
+        voice: String::new(),
         faction: String::new(),
         tags: vec![],
     }
@@ -217,6 +218,7 @@ fn rule(project: &str) -> AxiomDraft {
         object: "海雾".into(),
         scope_time: String::new(),
         scope_location: String::new(),
+        span: Default::default(),
         certainty: 1.0,
         source_entity_type: None,
         source_entity_id: None,
@@ -329,6 +331,7 @@ fn every_kind_of_long_text_can_mention_objects() {
                 object: String::new(),
                 scope_time: String::new(),
                 scope_location: String::new(),
+                span: Default::default(),
                 certainty: 1.0,
                 source_entity_type: None,
                 source_entity_id: None,

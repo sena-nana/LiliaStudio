@@ -168,6 +168,7 @@ mod tests {
             text: text.into(),
             facet: String::new(),
             tags: Vec::new(),
+            condition: String::new(),
             updated_at: String::new(),
         }
     }

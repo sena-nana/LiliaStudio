@@ -134,6 +134,7 @@ fn question(text: &str) -> JobInput {
         question: text.into(),
         template_id: None,
         target: None,
+        as_of: None,
     }
 }
 
@@ -191,6 +192,7 @@ fn chat_job_fills_selected_template_and_target() {
                     entity_type: "character".into(),
                     entity_id: sela.id.clone(),
                 }),
+                as_of: None,
             },
         )
         .unwrap();
@@ -201,6 +203,48 @@ fn chat_job_fills_selected_template_and_target() {
     assert!(prompt.contains("角色或目标：塞拉"));
     assert!(prompt.contains("分析问题：立场会动摇吗"));
     assert!(!prompt.contains("{{"));
+}
+
+#[test]
+fn a_question_about_an_earlier_time_leaves_out_what_happens_later() {
+    let fixture = fixture(FakeGateway::new(|_, _| Ok("她还在城墙。".into())));
+    let studio = &fixture.studio;
+    let snapshot = studio.snapshot(&fixture.project_id).unwrap();
+    let erin = &snapshot
+        .characters
+        .iter()
+        .find(|item| item.name == "艾琳")
+        .unwrap()
+        .id;
+    let theft = &snapshot
+        .events
+        .iter()
+        .find(|item| item.title == "矿脉失窃")
+        .unwrap()
+        .id;
+    for as_of in [Some(theft.clone()), None] {
+        let job = studio
+            .submit_job(
+                &fixture.project_id,
+                AiProviderKind::ClaudeCli,
+                JobInput::AgentChat {
+                    question: "艾琳现在在哪里？".into(),
+                    template_id: None,
+                    target: Some(EntityRef {
+                        entity_type: "character".into(),
+                        entity_id: erin.clone(),
+                    }),
+                    as_of,
+                },
+            )
+            .unwrap();
+        studio.run_job(&job.id).unwrap();
+    }
+    let prompts = fixture.gateway.prompts.lock().unwrap();
+    assert!(prompts[0].contains("代理指挥"));
+    assert!(!prompts[0].contains("去了银港"));
+    assert!(!prompts[0].contains("饥荒之夜"));
+    assert!(prompts[1].contains("去了银港"));
 }
 
 #[test]
@@ -397,7 +441,7 @@ fn audit_reports_conflicts_dangling_links_and_hints() {
 }
 
 #[test]
-fn archive_file_round_trips_participants_and_growth() {
+fn archive_file_round_trips_participants_and_changes() {
     let fixture = fixture(FakeGateway::new(|_, _| Ok(String::new())));
     let studio = &fixture.studio;
     let path = fixture.dir.path().join("export.json");
@@ -409,7 +453,7 @@ fn archive_file_round_trips_participants_and_growth() {
     let copy = studio.snapshot(&imported.id).unwrap();
     assert_eq!(imported.name, "北境纪事 副本");
     assert_eq!(copy.participants.len(), original.participants.len());
-    assert_eq!(copy.growth.records.len(), original.growth.records.len());
+    assert_eq!(copy.changes.len(), original.changes.len());
     assert_eq!(copy.relations.len(), original.relations.len());
     assert_eq!(
         actionable_count(&audit_snapshot(&copy)),
@@ -428,10 +472,21 @@ fn archive_import_accepts_version_two_and_rolls_back_on_failure() {
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let object = archive.as_object_mut().unwrap();
     object.remove("participants");
-    object.remove("traitDeltas");
+    object.remove("changes");
+    let ids = ["characters", "events"].map(|list| object[list][0]["id"].clone());
+    object.insert(
+        "traitDeltas".into(),
+        serde_json::json!([{
+            "characterId": ids[0], "sourceEventId": ids[1],
+            "traitName": "责任感", "delta": 0.3, "reason": "独自承担追责。"
+        }]),
+    );
     object.insert("version".into(), 2.into());
     std::fs::write(&path, archive.to_string()).unwrap();
-    studio.import_project(&path).unwrap();
+    let imported = studio.import_project(&path).unwrap();
+    let changes = studio.snapshot(&imported.id).unwrap().changes;
+    assert_eq!(changes[0].key, "责任感");
+    assert_eq!(changes[0].note, "独自承担追责，原数值 +0.3");
     let project_count = studio.projects().unwrap().len();
 
     archive["version"] = 99.into();
@@ -466,6 +521,7 @@ fn saving_an_event_keeps_its_participants() {
         description: event.description,
         time_label: event.time_label,
         sort_key: event.sort_key,
+        undated: false,
         start_label: event.start_label,
         end_label: event.end_label,
         location: event.location,

@@ -24,6 +24,7 @@ use ameya_core::{
         rag::RagIndexStatus,
         relation_workspace::RelationSuggestion,
         search::SearchResult,
+        timeline::{Slot, Timeline},
     },
     studio::{Diagnostics, ThemePreference},
 };
@@ -39,8 +40,8 @@ use nana_ui::{
 use crate::views::mentions::Mention;
 use crate::{
     forms::{
-        AxiomForm, CharacterForm, EntryForm, EventForm, Forms, NoteForm, ProjectForm,
-        ProvidersForm, RelationForm, TemplateForm, TraitForm, DEFAULT_ENTRY_TYPE, ENTRY_STATUSES,
+        AxiomForm, ChangeForm, CharacterForm, EntryForm, EventForm, Forms, NoteForm, ProjectForm,
+        ProvidersForm, RelationForm, TemplateForm, DEFAULT_ENTRY_TYPE, ENTRY_STATUSES,
     },
     message::{Confirmation, Msg},
 };
@@ -377,6 +378,26 @@ impl Finder {
     }
 }
 
+/// 图谱从中心向外显示几层。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    One,
+    Two,
+    All,
+}
+
+impl Reach {
+    pub const ALL: [Self; 3] = [Self::One, Self::Two, Self::All];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::One => "一层",
+            Self::Two => "两层",
+            Self::All => "全部",
+        }
+    }
+}
+
 /// 记一笔的两处输入。草稿只有一份，主窗口和小窗写的是同一份。
 #[derive(Clone, Copy)]
 pub struct Paper {
@@ -431,6 +452,8 @@ pub struct Ui {
     pub filter: Signal<String>,
     pub facet: Signal<Option<Arc<str>>>,
     pub tag: Signal<Option<Arc<str>>>,
+    /// 角色现在的状况。
+    pub condition: Signal<Option<Arc<str>>>,
     pub sort: Signal<Option<Arc<str>>>,
     /// 清单里用 `Ctrl` 选中的对象，以及正在填写的批量修改。
     pub picked: Signal<Vec<EntityRef>>,
@@ -475,12 +498,18 @@ pub struct Ui {
     /// 当前对象的历史版本，从新到旧。
     pub versions: Signal<Vec<ObjectVersion>>,
     pub suggestions: Signal<Vec<RelationSuggestion>>,
-    pub trait_form: Store<TraitForm>,
-    pub trait_open: Signal<bool>,
+    pub change: Store<ChangeForm>,
+    pub change_open: Signal<bool>,
+    /// “截至”选中的事件，空字符串表示看现在。档案、图谱和提问共用。
+    pub moment: Signal<Option<Arc<str>>>,
 
     pub graph_kinds: Signal<Vec<Kind>>,
+    /// 选中的对象，在右侧面板里展开。
     pub graph_focus: Signal<Option<EntityRef>>,
-    pub graph_nearby: Signal<bool>,
+    /// 画布的中心，没有指定时是最近打开的对象。
+    pub graph_center: Signal<Option<EntityRef>>,
+    pub graph_reach: Signal<Reach>,
+    pub graph_options: Signal<bool>,
     pub graph_mentions: Signal<bool>,
     /// `None` 表示自动适应画布，用户平移或缩放后固定下来。
     pub graph_viewport: Signal<Option<GraphViewport>>,
@@ -554,6 +583,7 @@ impl Ui {
             filter: signal(String::new()),
             facet: signal(Some("".into())),
             tag: signal(Some("".into())),
+            condition: signal(Some("".into())),
             sort: signal(Some("".into())),
             picked: signal(Vec::new()),
             batch: signal(None),
@@ -583,11 +613,14 @@ impl Ui {
             relation_open: signal(false),
             versions: signal(Vec::new()),
             suggestions: signal(Vec::new()),
-            trait_form: store(TraitForm::default()),
-            trait_open: signal(false),
+            change: store(ChangeForm::blank(&Kind::Character.entity(""))),
+            change_open: signal(false),
+            moment: signal(Some("".into())),
             graph_kinds: signal(Kind::ALL.to_vec()),
             graph_focus: signal(None),
-            graph_nearby: signal(false),
+            graph_center: signal(None),
+            graph_reach: signal(Reach::One),
+            graph_options: signal(false),
             graph_mentions: signal(false),
             graph_viewport: signal(None),
             graph_moved: signal(BTreeMap::new()),
@@ -632,14 +665,14 @@ impl Ui {
     /// 清单是否设了条件。
     pub fn refined(&self) -> bool {
         !self.filter.with(String::is_empty)
-            || [self.facet, self.tag, self.sort]
+            || [self.facet, self.tag, self.condition, self.sort]
                 .into_iter()
                 .any(|value| !chosen(value).is_empty())
     }
 
     pub fn clear_refinement(&self) {
         self.filter.set(String::new());
-        for value in [self.facet, self.tag, self.sort] {
+        for value in [self.facet, self.tag, self.condition, self.sort] {
             value.set(Some("".into()));
         }
     }
@@ -681,6 +714,18 @@ impl Ui {
     pub fn current(&self) -> Option<EntityRef> {
         self.selection
             .with(|selection| selection.as_ref().and_then(Selection::entity).cloned())
+    }
+
+    /// “截至”选中的事件；它被删除或移出先后时按现在算。
+    pub fn as_of(&self) -> Option<String> {
+        let chosen = self.moment.get().filter(|id| !id.is_empty())?;
+        self.library.with(|library| {
+            library
+                .events
+                .iter()
+                .any(|event| *event.id == *chosen && !event.undated)
+                .then(|| chosen.to_string())
+        })
     }
 
     pub fn docked(&self) -> Option<Docked> {
@@ -839,6 +884,8 @@ pub struct ObjectRow {
     /// [`Shelf::facet`] 所指字段的内容。
     pub facet: String,
     pub tags: Vec<String>,
+    /// 角色现在的状况。
+    pub condition: String,
     pub updated_at: String,
 }
 
@@ -880,6 +927,7 @@ pub fn objects(library: &LibraryProjectSnapshot) -> Vec<ObjectRow> {
             text: text.to_lowercase(),
             facet: facet.into(),
             tags: tags.to_vec(),
+            condition: String::new(),
             updated_at: updated_at.into(),
         }
     };
@@ -890,6 +938,7 @@ pub fn objects(library: &LibraryProjectSnapshot) -> Vec<ObjectRow> {
             .find(|sentence| !sentence.is_empty())
             .unwrap_or_default()
     };
+    let timeline = Timeline::new(library);
     let mut rows = Vec::new();
     rows.extend(library.entries.iter().map(|entry| {
         let text = format!(
@@ -920,6 +969,7 @@ pub fn objects(library: &LibraryProjectSnapshot) -> Vec<ObjectRow> {
             &character.goals,
             &character.fears,
             &character.appearance,
+            &character.voice,
         ];
         let text = format!(
             "{} {} {} {} {}",
@@ -929,7 +979,7 @@ pub fn objects(library: &LibraryProjectSnapshot) -> Vec<ObjectRow> {
             character.tags.join(" "),
             documents.map(|document| plain(document)).join(" ")
         );
-        row(
+        let mut row = row(
             Shelf::of(Kind::Character),
             &character.id,
             &character.name,
@@ -940,7 +990,12 @@ pub fn objects(library: &LibraryProjectSnapshot) -> Vec<ObjectRow> {
                 &character.tags,
                 &character.updated_at,
             ),
-        )
+        );
+        let state = timeline.state(&row.entity, None);
+        row.condition = state
+            .condition
+            .map_or(String::new(), |now| now.change.value.trim().into());
+        row
     }));
     rows.extend(library.events.iter().map(|event| {
         let text = format!(
@@ -994,11 +1049,12 @@ pub const SORT_RECENT: &str = "recent";
 /// 一类资料的清单，已按当前条件筛选和排序。
 pub fn listed(ui: Ui, rows: &[ObjectRow]) -> Vec<ObjectRow> {
     let text = ui.filter.get().trim().to_lowercase();
-    let (facet, tag) = (chosen(ui.facet), chosen(ui.tag));
+    let (facet, tag, condition) = (chosen(ui.facet), chosen(ui.tag), chosen(ui.condition));
     let mut rows: Vec<_> = rows
         .iter()
         .filter(|row| row.text.contains(&text))
         .filter(|row| facet.is_empty() || *row.facet == *facet)
+        .filter(|row| condition.is_empty() || *row.condition == *condition)
         .filter(|row| tag.is_empty() || row.tags.iter().any(|item| **item == *tag))
         .cloned()
         .collect();
@@ -1010,7 +1066,7 @@ pub fn listed(ui: Ui, rows: &[ObjectRow]) -> Vec<ObjectRow> {
     rows
 }
 
-fn chosen(value: Signal<Option<Arc<str>>>) -> Arc<str> {
+pub fn chosen(value: Signal<Option<Arc<str>>>) -> Arc<str> {
     value.get().unwrap_or_default()
 }
 
@@ -1025,6 +1081,18 @@ pub fn first_sentence(text: &str) -> String {
         .find(|(_, c)| "。！？!?".contains(*c))
         .map_or(line.len(), |(at, c)| at + c.len_utf8());
     line[..end].into()
+}
+
+/// 紧跟在 `previous` 之后的位置，没有 `previous` 时是最早。
+pub fn slot_after(library: &LibraryProjectSnapshot, event: &str, previous: Option<&str>) -> Slot {
+    let timeline = Timeline::new(library);
+    let next = previous
+        .and_then(|previous| timeline.position(previous))
+        .map_or(0, |position| position + 1);
+    timeline.events()[next..]
+        .iter()
+        .find(|item| item.id != event)
+        .map_or(Slot::Last, |item| Slot::Before(item.id.clone()))
 }
 
 /// 规则写成的一句话。

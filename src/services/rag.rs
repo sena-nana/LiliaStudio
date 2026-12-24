@@ -312,6 +312,11 @@ fn character_document_text(character: &Character) -> String {
         "恐惧",
         &entry_rich_text_to_plain_text(&character.fears),
     );
+    push_text_field(
+        &mut fields,
+        "语气",
+        &entry_rich_text_to_plain_text(&character.voice),
+    );
     push_text_field(&mut fields, "阵营", &character.faction);
     push_list_field(&mut fields, "标签", &character.tags);
     fields.join("\n")

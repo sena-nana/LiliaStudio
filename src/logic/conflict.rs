@@ -26,6 +26,8 @@ pub struct Fact<'a> {
     pub object: Term<'a>,
     pub scope_time: &'a str,
     pub scope_location: Term<'a>,
+    /// 起止事件在时间线上的位置，空表示不限。
+    pub range: (Option<usize>, Option<usize>),
 }
 
 impl Fact<'_> {
@@ -40,6 +42,15 @@ impl Fact<'_> {
                 || blank(other.scope_time)
                 || same(self.scope_time, other.scope_time))
             && self.scope_location.overlaps(&other.scope_location)
+            && self.starts_before_end_of(other)
+            && other.starts_before_end_of(self)
+    }
+
+    fn starts_before_end_of(&self, other: &Self) -> bool {
+        self.range
+            .0
+            .zip(other.range.1)
+            .is_none_or(|(start, end)| start < end)
     }
 
     fn complete(&self) -> bool {

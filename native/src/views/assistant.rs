@@ -223,6 +223,7 @@ fn composer(ui: Ui, scoped: bool) -> impl IntoView {
                     .css(css! { gap: theme(space-xs); align-items: center; flex-wrap: wrap; flex-grow: 1; flex-shrink: 1; flex-basis: 0; min-width: 0; })
                     .children((
                         about,
+                        super::as_of(ui),
                         picker("提示词模板", tabler::TEMPLATE, templates, ui.template_id),
                         service,
                     )),

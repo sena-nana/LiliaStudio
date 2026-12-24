@@ -9,8 +9,8 @@ use crate::domain::{
     event::{Event, EventParticipant, EventRepository},
     object_ref::{ObjectRef, ObjectRefRepository},
     relation::{EntityRef, Relation, RelationRepository},
+    state_change::{StateChange, StateChangeRepository},
 };
-use crate::services::character_growth::{list_growth_workspace, CharacterGrowthWorkspaceSnapshot};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -33,7 +33,8 @@ pub struct LibraryProjectSnapshot {
     pub references: Vec<ObjectRef>,
     pub deleted: Vec<DeletedObject>,
     pub waivers: Vec<CheckWaiver>,
-    pub growth: CharacterGrowthWorkspaceSnapshot,
+    /// 同一个事件带来的变化按发生的先后排列。
+    pub changes: Vec<StateChange>,
 }
 
 pub fn load_project_snapshot(
@@ -51,7 +52,7 @@ pub fn load_project_snapshot(
         references: ObjectRefRepository::new(connection).list_project(project_id)?,
         deleted: list_deleted(connection, project_id)?,
         waivers: CheckWaiverRepository::new(connection).list_project(project_id)?,
-        growth: list_growth_workspace(connection, project_id)?,
+        changes: StateChangeRepository::new(connection).list_project(project_id)?,
     })
 }
 

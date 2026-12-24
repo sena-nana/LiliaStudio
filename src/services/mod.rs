@@ -1,7 +1,6 @@
 pub mod assistant;
 pub mod audit;
 pub mod batch;
-pub mod character_growth;
 pub mod documents;
 pub mod extraction;
 pub mod history;
@@ -15,3 +14,4 @@ pub mod references;
 pub mod relation_workspace;
 pub mod sample;
 pub mod search;
+pub mod timeline;

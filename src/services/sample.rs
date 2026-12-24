@@ -1,4 +1,4 @@
-//! 首次使用时可一键创建的示例项目，数据覆盖四类对象、关系、成长和一处规则冲突。
+//! 首次使用时可一键创建的示例项目，数据覆盖四类对象、关系、变化和一处规则冲突。
 
 use rusqlite::{params, Connection};
 
@@ -6,16 +6,16 @@ use crate::{
     domain::{
         axiom::{AxiomDraft, AxiomRepository},
         character::{CharacterDraft, CharacterRepository},
-        character_trait_delta::CharacterTraitDeltaRecordDraft,
         entry::{EntryDraft, EntryRepository},
         entry_rich_text::{entry_rich_text_to_plain_text, mention_node},
         event::{EventDraft, EventParticipantDraft, EventRepository},
         project::{Project, ProjectDraft, ProjectRepository},
-        relation::{EntityRef, RelationDraft, RelationRepository},
+        relation::{EntityRef, EventSpan, RelationDraft, RelationRepository},
+        state_change::{ChangeKind, StateChange, StateChangeRepository},
     },
     services::{
-        character_growth::create_trait_delta_record,
         references::{set_link, sync_mentions},
+        search::load_entity_title,
     },
 };
 
@@ -132,23 +132,51 @@ pub fn create_sample_project(connection: &Connection) -> rusqlite::Result<Projec
         sample.relation(source, target, relation_type, description)?;
     }
 
-    for (character, event, trait_name, delta, reason) in [
-        (&erin, &theft, "责任感", 0.3, "独自承担失窃的追责。"),
-        (&erin, &famine, "责任感", 0.4, "顶住压力推行配给制。"),
-        (&erin, &famine, "对商会的信任", -0.5, "目睹商会囤粮。"),
-    ] {
-        create_trait_delta_record(
-            connection,
-            CharacterTraitDeltaRecordDraft {
-                project_id: project.id.clone(),
-                character_id: character.entity_id.clone(),
-                source_event_id: event.entity_id.clone(),
-                trait_name: trait_name.into(),
-                delta,
-                reason: reason.into(),
-            },
-        )?;
-    }
+    sample.changes(
+        &theft,
+        &[
+            (
+                &erin,
+                ChangeKind::Role,
+                "守夜人",
+                "代理指挥",
+                None,
+                "受命追查矿脉失窃",
+            ),
+            (&erin, ChangeKind::Trait, "责任感", "独自扛下追责", None, ""),
+            (&ron, ChangeKind::Condition, "", "被停职", None, "拒绝作证"),
+        ],
+    )?;
+    sample.changes(
+        &famine,
+        &[
+            (
+                &erin,
+                ChangeKind::Place,
+                "",
+                "银港",
+                None,
+                "带守军南下维持秩序",
+            ),
+            (&erin, ChangeKind::Learned, "", "商会一直在囤粮", None, ""),
+            (
+                &erin,
+                ChangeKind::Trait,
+                "对商会的信任",
+                "不再相信商会的账目",
+                None,
+                "目睹商会囤粮",
+            ),
+            (
+                &sela,
+                ChangeKind::Place,
+                "",
+                "",
+                Some(&wall),
+                "押送让出的一成存粮",
+            ),
+        ],
+    )?;
     for (source, field, target) in [
         (&sela, "faction", &guild),
         (&theft, "location", &wall),
@@ -161,6 +189,16 @@ pub fn create_sample_project(connection: &Connection) -> rusqlite::Result<Projec
 
     Ok(project)
 }
+
+/// 对象、种类、键、内容、引用、说明。
+type ChangeSeed<'a> = (
+    &'a EntityRef,
+    ChangeKind,
+    &'static str,
+    &'static str,
+    Option<&'a EntityRef>,
+    &'static str,
+);
 
 struct Sample<'a> {
     connection: &'a Connection,
@@ -249,6 +287,7 @@ impl Sample<'_> {
             },
             summary: seed.summary.into(),
             appearance: String::new(),
+            voice: String::new(),
             goals: seed.goals.into(),
             motivations: seed.motivations.into(),
             fears: seed.fears.into(),
@@ -270,6 +309,7 @@ impl Sample<'_> {
                 description: seed.description.into(),
                 time_label: seed.time_label.into(),
                 sort_key: seed.sort_key,
+                undated: false,
                 start_label: String::new(),
                 end_label: String::new(),
                 location: seed.location.into(),
@@ -289,6 +329,36 @@ impl Sample<'_> {
         Ok(entity("event", event.id))
     }
 
+    fn changes(&self, event: &EntityRef, changes: &[ChangeSeed<'_>]) -> rusqlite::Result<()> {
+        let changes = changes
+            .iter()
+            .map(|(entity, kind, key, value, target, note)| {
+                let value = match target {
+                    Some(target) => {
+                        load_entity_title(self.connection, &target.entity_type, &target.entity_id)?
+                            .unwrap_or_default()
+                    }
+                    None => (*value).into(),
+                };
+                Ok(StateChange {
+                    id: String::new(),
+                    event_id: event.entity_id.clone(),
+                    entity: (*entity).clone(),
+                    kind: *kind,
+                    key: (*key).into(),
+                    value,
+                    target: target.cloned(),
+                    note: (*note).into(),
+                })
+            })
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        StateChangeRepository::new(self.connection).replace(
+            self.project_id,
+            &event.entity_id,
+            &changes,
+        )
+    }
+
     fn axiom(
         &self,
         subject: &str,
@@ -304,6 +374,7 @@ impl Sample<'_> {
                 object: object.into(),
                 scope_time: String::new(),
                 scope_location: String::new(),
+                span: EventSpan::default(),
                 certainty: 1.0,
                 source_entity_type: None,
                 source_entity_id: None,
@@ -329,6 +400,7 @@ impl Sample<'_> {
                 description: description.into(),
                 confidence: 1.0,
                 directed: true,
+                span: EventSpan::default(),
             })
             .map(drop)
     }

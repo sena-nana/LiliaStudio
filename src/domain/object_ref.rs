@@ -50,7 +50,14 @@ pub(crate) fn text_columns(entity_type: &str) -> Option<(&'static str, &'static 
         "entry" => ("entries", &["summary", "body"]),
         "character" => (
             "characters",
-            &["summary", "appearance", "goals", "motivations", "fears"],
+            &[
+                "summary",
+                "appearance",
+                "goals",
+                "motivations",
+                "fears",
+                "voice",
+            ],
         ),
         "event" => ("events", &["description", "outcome"]),
         "axiom" => ("axioms", &["natural_language"]),

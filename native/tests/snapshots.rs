@@ -38,7 +38,7 @@ fn library(theme: ThemePreference, tag: &str) {
     bench.click("取消");
     bench.menu("记录变化");
     bench.revealed();
-    shot(&mut bench, tag, "growth");
+    shot(&mut bench, tag, "change-form");
     bench.click("问助手");
     shot(&mut bench, tag, "beside");
     bench.click("关闭面板");
@@ -62,6 +62,12 @@ fn library(theme: ThemePreference, tag: &str) {
     shot(&mut bench, tag, "event");
     bench.menu("属性");
     shot(&mut bench, tag, "event-details");
+    let night = bench.library().events;
+    let theft = night.iter().find(|item| item.title == "矿脉失窃").unwrap();
+    bench.ui().moment.set(Some(theft.id.as_str().into()));
+    bench.open("角色", "艾琳");
+    shot(&mut bench, tag, "look-back");
+    bench.ui().moment.set(Some("".into()));
     bench.click("规则");
     shot(&mut bench, tag, "rules");
     bench.click("新建");
@@ -78,6 +84,17 @@ fn areas(theme: ThemePreference, tag: &str) {
         bench.press(key, true);
         shot(&mut bench, tag, name);
     }
+    bench.click("显示选项");
+    bench.click("全部");
+    shot(&mut bench, tag, "graph-all");
+    bench.press("2", true);
+    let ron = bench.library().characters;
+    let ron = ron.iter().find(|item| item.name == "罗恩").unwrap();
+    bench
+        .ui()
+        .timeline_who
+        .set(Some(format!("character:{}", ron.id).into()));
+    shot(&mut bench, tag, "timeline-ron");
     bench.click("北境纪事");
     shot(&mut bench, tag, "project-menu");
     bench.click("编辑当前项目…");

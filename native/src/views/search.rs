@@ -212,9 +212,24 @@ fn read(ui: Ui, entity: EntityRef, query: &str) -> Option<Preview> {
             Ui::forms_for(library, Some(&selection)),
         ))
     })?;
-    let state = ui
-        .disputes
-        .with(|disputes| object::state(&forms, kind, object::disputed(disputes, Some(&entity))));
+    let happened = object::happened(ui, &entity, None);
+    let base = ui.disputes.with(|disputes| {
+        object::state(
+            &forms,
+            kind,
+            object::disputed(disputes, Some(&entity)),
+            &happened,
+        )
+    });
+    let words: Vec<_> = std::iter::once(base)
+        .chain(happened.into_iter().map(|(text, _)| text))
+        .filter(|text| !text.is_empty())
+        .collect();
+    let state = if words.is_empty() {
+        String::new()
+    } else {
+        format!("{}。", words.join("，"))
+    };
     let tags = match kind {
         Kind::Entry => &forms.entry.tags,
         Kind::Character => &forms.character.tags,

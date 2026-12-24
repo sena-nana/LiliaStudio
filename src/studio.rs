@@ -26,10 +26,6 @@ use crate::{
     domain::{
         axiom::{Axiom, AxiomDraft, AxiomRepository},
         character::{Character, CharacterDraft, CharacterRepository},
-        character_trait_delta::{
-            CharacterTraitDeltaRecord, CharacterTraitDeltaRecordDraft,
-            CharacterTraitDeltaRepository,
-        },
         check_waiver::{CheckWaiver, CheckWaiverRepository},
         entry::{Entry, EntryDraft, EntryRepository},
         event::{Event, EventDraft, EventParticipantDraft, EventRepository},
@@ -37,6 +33,7 @@ use crate::{
         project::{Project, ProjectDraft, ProjectRepository},
         proposal::{Proposal, ProposalContent, ProposalRepository, ProposalStatus},
         relation::{EntityRef, Relation, RelationDraft, RelationRepository},
+        state_change::{ChangeKind, StateChange, StateChangeRepository},
     },
     services::{
         assistant::{
@@ -46,12 +43,11 @@ use crate::{
         batch::{
             change_objects, delete_object, restore_object, undo_change, BatchChange, BatchUndo,
         },
-        character_growth::create_trait_delta_record,
         documents::{read_document, read_pasted},
         extraction::extraction_batches,
         history::{
-            link_field, list_versions, restore_version, write_object, ObjectContent,
-            ObjectSnapshot, ObjectVersion, VersionSource,
+            link_field, list_versions, restore_version, revert_edit, write_object, ObjectContent,
+            ObjectEdit, ObjectSnapshot, ObjectVersion, VersionSource,
         },
         import_export::{export_project, import_project, ProjectArchive},
         jobs::{self, AiJob, AiJobDraft, AiJobLog, JobInput},
@@ -70,6 +66,7 @@ use crate::{
         relation_workspace::{relation_suggestions, RelationSuggestion},
         sample::create_sample_project,
         search::{semantic_search_results, SearchResult},
+        timeline::{arrange_event, remove_change, save_change, Slot},
     },
 };
 
@@ -219,6 +216,7 @@ impl Studio {
         })
     }
 
+    /// 事件带来的变化单独编辑，见 [`Studio::save_change`]，这里保持原样。
     pub fn save_event(
         &self,
         id: Option<&str>,
@@ -227,7 +225,13 @@ impl Studio {
         links: &[FieldLink],
     ) -> Result<Event, String> {
         draft.title = required(&draft.title, "请填写标题")?;
-        let content = ObjectContent::Event(draft, participants);
+        let changes = match id {
+            Some(id) => {
+                self.read(|connection| StateChangeRepository::new(connection).list_event(id))?
+            }
+            None => Vec::new(),
+        };
+        let content = ObjectContent::Event(draft, participants, changes);
         self.save_object(id, content, links, |connection, id| {
             EventRepository::new(connection).get(id)
         })
@@ -358,16 +362,41 @@ impl Studio {
         self.read(|connection| relation_suggestions(connection, project_id, entity.clone()))
     }
 
-    pub fn add_trait_delta(
-        &self,
-        mut draft: CharacterTraitDeltaRecordDraft,
-    ) -> Result<CharacterTraitDeltaRecord, String> {
-        draft.trait_name = required(&draft.trait_name, "请填写特质名称")?;
-        self.write(|connection| create_trait_delta_record(connection, draft))
+    // ---- 时间 ----
+
+    /// 新增或修改一条变化；换了事件时从原来的事件里移走。
+    pub fn save_change(&self, mut change: StateChange) -> Result<(), String> {
+        let asked = match change.kind {
+            ChangeKind::Place => "请填写去了哪里",
+            ChangeKind::Condition => "请填写变成了什么状况",
+            ChangeKind::Learned => "请填写得知了什么",
+            ChangeKind::Gained => "请填写得到了什么",
+            ChangeKind::Lost => "请填写失去了什么",
+            ChangeKind::Role | ChangeKind::Trait => "",
+        };
+        if change.kind == ChangeKind::Trait {
+            change.key = required(&change.key, "请填写特质名称")?;
+        }
+        if change.kind == ChangeKind::Role && change.value.trim().is_empty() {
+            change.key = required(&change.key, "请填写身份")?;
+        }
+        if !asked.is_empty() {
+            change.value = required(&change.value, asked)?;
+        }
+        self.write(|connection| save_change(connection, change))
     }
 
-    pub fn delete_trait_delta(&self, id: &str) -> Result<(), String> {
-        self.write(|connection| CharacterTraitDeltaRepository::new(connection).soft_delete(id))
+    /// 返回这次修改，可以用 [`Studio::undo_edit`] 撤销。
+    pub fn delete_change(&self, id: &str) -> Result<Option<ObjectEdit>, String> {
+        self.write(|connection| remove_change(connection, id))
+    }
+
+    pub fn undo_edit(&self, edit: &ObjectEdit) -> Result<(), String> {
+        self.write(|connection| revert_edit(connection, edit))
+    }
+
+    pub fn arrange_event(&self, event_id: &str, slot: &Slot) -> Result<(), String> {
+        self.write(|connection| arrange_event(connection, event_id, slot))
     }
 
     // ---- 语义检索 ----
@@ -503,9 +532,16 @@ impl Studio {
                 question,
                 template_id,
                 target,
+                as_of,
             } => {
-                let context =
-                    self.job_context(project_id, &job.id, &question, target.as_ref(), false)?;
+                let context = self.job_context(
+                    project_id,
+                    &job.id,
+                    &question,
+                    target.as_ref(),
+                    as_of.as_deref(),
+                    false,
+                )?;
                 let target_title = target.as_ref().and_then(|target| {
                     context
                         .references
@@ -531,7 +567,7 @@ impl Studio {
                 constraints,
             } => {
                 let query = format!("{scenario}\n{constraints}");
-                let context = self.job_context(project_id, &job.id, &query, None, true)?;
+                let context = self.job_context(project_id, &job.id, &query, None, None, true)?;
                 self.write(|connection| {
                     build_simulation_messages(connection, &scenario, &constraints, &context)
                 })?
@@ -547,6 +583,7 @@ impl Studio {
         job_id: &str,
         text: &str,
         target: Option<&EntityRef>,
+        as_of: Option<&str>,
         include_axioms: bool,
     ) -> Result<ProjectContext, String> {
         let semantic = match self.semantic_matches(project_id, text) {
@@ -567,6 +604,7 @@ impl Studio {
                 ContextQuery {
                     text,
                     target,
+                    as_of,
                     include_axioms,
                     semantic,
                 },

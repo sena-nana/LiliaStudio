@@ -232,6 +232,7 @@ fn seed_project_documents(connection: &rusqlite::Connection) -> SeededDocuments 
             goals: "守住潮汐城".into(),
             motivations: "保护居民".into(),
             fears: "月门失控".into(),
+            voice: String::new(),
             faction: "守门会".into(),
             tags: vec!["主角".into()],
         })
@@ -244,6 +245,7 @@ fn seed_project_documents(connection: &rusqlite::Connection) -> SeededDocuments 
                 description: "双月夜时月门短暂开启".into(),
                 time_label: "双月夜".into(),
                 sort_key: 10,
+                undated: false,
                 start_label: "夜初".into(),
                 end_label: "夜半".into(),
                 location: "潮汐城".into(),
@@ -262,6 +264,7 @@ fn seed_project_documents(connection: &rusqlite::Connection) -> SeededDocuments 
             object: "双月夜开启".into(),
             scope_time: "双月夜".into(),
             scope_location: "潮汐城".into(),
+            span: Default::default(),
             certainty: 1.0,
             source_entity_type: Some("entry".into()),
             source_entity_id: Some(entry.id.clone()),

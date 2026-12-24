@@ -7,7 +7,7 @@ use crate::domain::{
     character::CharacterRepository,
     entry::EntryRepository,
     event::EventRepository,
-    relation::{EntityRef, RelationRepository},
+    relation::{EntityRef, EventSpan, RelationRepository},
 };
 
 use super::{
@@ -38,6 +38,8 @@ pub enum BatchUndo {
     Reattach {
         edits: Vec<ObjectEdit>,
         relations: Vec<String>,
+        /// 起止原本是这个对象的关系。
+        spans: Vec<(String, EventSpan)>,
     },
     Restore(Vec<EntityRef>),
 }
@@ -49,7 +51,11 @@ impl BatchUndo {
             Self::RemoveTag(_, entities) | Self::Restore(entities) => entities.len(),
             Self::SetEntryTypes(entries) => entries.len(),
             Self::SetCertainties(rules) => rules.len(),
-            Self::Reattach { edits, relations } => edits.len() + relations.len(),
+            Self::Reattach {
+                edits,
+                relations,
+                spans,
+            } => edits.len() + relations.len() + spans.len(),
         }
     }
 
@@ -111,6 +117,7 @@ pub fn change_objects(
         BatchChange::Detach => {
             let mut edits = Vec::new();
             let mut dropped = Vec::new();
+            let mut spans = Vec::new();
             let relations = RelationRepository::new(connection);
             for entity in entities {
                 for source in referring_objects(connection, entity)? {
@@ -120,10 +127,19 @@ pub fn change_objects(
                     relations.soft_delete(&relation.id)?;
                     dropped.push(relation.id);
                 }
+                if entity.entity_type == "event" {
+                    for relation in relations.list_bounded(&entity.entity_id)? {
+                        let mut span = relation.span.clone();
+                        span.forget(&entity.entity_id);
+                        relations.set_span(&relation.id, &span)?;
+                        spans.push((relation.id, relation.span));
+                    }
+                }
             }
             Ok(BatchUndo::Reattach {
                 edits,
                 relations: dropped,
+                spans,
             })
         }
         BatchChange::Delete => {
@@ -164,7 +180,14 @@ pub fn undo_change(connection: &Connection, undo: &BatchUndo) -> rusqlite::Resul
                 })?;
             }
         }
-        BatchUndo::Reattach { edits, relations } => {
+        BatchUndo::Reattach {
+            edits,
+            relations,
+            spans,
+        } => {
+            for (relation, span) in spans.iter().rev() {
+                RelationRepository::new(connection).set_span(relation, span)?;
+            }
             for edit in edits.iter().rev() {
                 revert_edit(connection, edit)?;
             }
@@ -207,7 +230,7 @@ fn tags(content: &mut ObjectContent) -> &mut Vec<String> {
     match content {
         ObjectContent::Entry(item) => &mut item.tags,
         ObjectContent::Character(item) => &mut item.tags,
-        ObjectContent::Event(item, _) => &mut item.tags,
+        ObjectContent::Event(item, ..) => &mut item.tags,
         ObjectContent::Axiom(item) => &mut item.tags,
     }
 }

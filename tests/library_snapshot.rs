@@ -41,6 +41,7 @@ fn library_project_snapshot_returns_core_collections_in_one_read() {
             goals: String::new(),
             motivations: String::new(),
             fears: String::new(),
+            voice: String::new(),
             faction: String::new(),
             tags: vec![],
         })
@@ -53,6 +54,7 @@ fn library_project_snapshot_returns_core_collections_in_one_read() {
                 description: String::new(),
                 time_label: "第三纪".into(),
                 sort_key: 1,
+                undated: false,
                 start_label: String::new(),
                 end_label: String::new(),
                 location: String::new(),
@@ -71,6 +73,7 @@ fn library_project_snapshot_returns_core_collections_in_one_read() {
             object: "稀有".into(),
             scope_time: String::new(),
             scope_location: String::new(),
+            span: Default::default(),
             certainty: 1.0,
             source_entity_type: None,
             source_entity_id: None,
@@ -87,6 +90,7 @@ fn library_project_snapshot_returns_core_collections_in_one_read() {
             description: String::new(),
             confidence: 1.0,
             directed: true,
+            span: Default::default(),
         })
         .unwrap();
 

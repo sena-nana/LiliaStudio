@@ -5,8 +5,10 @@ use ameya_core::{
     domain::{object_ref::ObjectRef, relation::EntityRef},
     services::{
         batch::{BatchChange, BatchUndo},
+        history::ObjectEdit,
         proposals::AcceptUndo,
         search::SearchResult,
+        timeline::Slot,
     },
     studio::{ImportSource, ThemePreference},
 };
@@ -108,9 +110,14 @@ pub enum Msg {
     RestoreRelation(String),
     AcceptSuggestion(usize),
 
-    EditTrait(bool),
-    SaveTrait,
-    DeleteTrait(String),
+    /// 填写一条变化，有编号时修改已有的。
+    EditChange(Option<String>),
+    CloseChange,
+    SaveChange,
+    DeleteChange(String),
+    UndoEdit(Box<ObjectEdit>),
+    /// 调整事件的先后。
+    Arrange(String, Slot),
 
     Ask,
     AskAbout(EntityRef),
@@ -215,7 +222,6 @@ impl Msg {
                 "内置模板会恢复为出厂内容，自定义模板不受影响。",
                 "恢复",
             ),
-            Self::DeleteTrait(_) => ("删除成长记录", "这条特质变化会从角色成长中移除。", "删除"),
             Self::ClearProviderKey(_) => (
                 "清除密钥",
                 "密钥会从系统凭据中删除，需要重新填写才能使用。",

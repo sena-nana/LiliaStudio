@@ -23,23 +23,23 @@ mod titlebar;
 
 use std::sync::Arc;
 
-use ameya_core::services::library::LibraryProjectSnapshot;
+use ameya_core::services::{library::LibraryProjectSnapshot, timeline::Timeline};
 use nana_ui::{
     core::{ControlSize, LineHeightSpec},
-    css,
+    css, icons_tabler as tabler,
     runtime::{
         rich::{RichSpanStyle, RichText},
         view::{
             action_menu_item, breadcrumb, button, capsule_bar, column, computed, dynamic, each,
             empty_state, entity_ref, group_block, heading_row, heading_tools, on_mount, row,
-            select, settings_row, text_input, widget, AnyView, CapsuleItem, Computed,
+            select, settings_row, text_input, when, widget, AnyView, CapsuleItem, Computed,
             DesktopShellElExt, El, EntityRef, IntoProp, IntoView, NodeRef, SettingsRowElExt,
-            Signal, Writable,
+            Signal, StorePath, Writable,
         },
         ActionMenu, Activate, Button, Card, DesktopShell, Dialog, FormField, Icon, IconButton,
         Icons, LengthSpec, ListItem, ModalInitialFocus, NodeStyle, RowToolsRest, ScrollAxes,
-        ScrollView, SearchDropdown, SearchDropdownOption, Select, SelectOption, SemanticColorRole,
-        SettingsRow, Stack, Text, TextArea, WorkspaceModel,
+        ScrollView, SearchDropdown, SearchDropdownOption, SelectChanged, SelectOption,
+        SemanticColorRole, SettingsRow, Stack, Text, TextArea, WorkspaceModel,
     },
     theme::{ElevationRole, RadiusTier, SpacingStep, TextWeight, TypeRole},
     widgets::{Breadcrumb, BreadcrumbEvent},
@@ -588,16 +588,59 @@ fn long_input(
         .width(Some(LengthSpec::Fill))
 }
 
-fn choice(
+/// 排进先后的事件，从早到晚。
+fn event_options(ui: Ui, none: &'static str) -> Vec<SelectOption> {
+    ui.library.with(|library| {
+        std::iter::once(SelectOption::new("", none))
+            .chain(
+                Timeline::new(library)
+                    .events()
+                    .iter()
+                    .map(|event| SelectOption::new(event.id.clone(), event.title.clone())),
+            )
+            .collect()
+    })
+}
+
+/// 选一个事件，或者不限。
+fn event_choice(
+    ui: Ui,
     label: &'static str,
-    options: impl IntoProp<Vec<SelectOption>>,
-    value: impl Writable<Option<Arc<str>>>,
-) -> El<Select> {
+    none: &'static str,
+    value: impl StorePath<Value = Option<String>>,
+) -> impl IntoView {
     select()
         .label(Some(Arc::from(label)))
-        .options(options)
-        .model(value)
         .width(Some(LengthSpec::Fill))
+        .options(move || event_options(ui, none))
+        .value(move || Some(Arc::from(value.get().unwrap_or_default())))
+        .on(move |event: &SelectChanged| {
+            value.set(Some(event.value.to_string()).filter(|id| !id.is_empty()));
+        })
+}
+
+fn event_field(
+    ui: Ui,
+    label: &'static str,
+    none: &'static str,
+    value: impl StorePath<Value = Option<String>>,
+) -> impl IntoView {
+    field(label, event_choice(ui, label, none, value))
+}
+
+/// 选择看哪个事件之后的样子；没有排好先后的事件时不出现。
+fn as_of(ui: Ui) -> impl IntoView {
+    when(
+        move || event_options(ui, "").len() > 1,
+        move || {
+            picker(
+                "截至",
+                tabler::CLOCK,
+                move || event_options(ui, "现在"),
+                ui.moment,
+            )
+        },
+    )
 }
 
 /// 胶囊形的取值菜单，放在输入区和标题行里。

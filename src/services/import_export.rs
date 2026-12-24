@@ -6,20 +6,17 @@ use serde::{Deserialize, Serialize};
 use crate::domain::{
     axiom::{Axiom, AxiomDraft, AxiomRepository},
     character::{Character, CharacterDraft, CharacterRepository},
-    character_trait_delta::{
-        CharacterTraitDeltaRecord, CharacterTraitDeltaRecordDraft, CharacterTraitDeltaRepository,
-    },
     check_waiver::{CheckWaiver, CheckWaiverRepository},
     entry::{Entry, EntryDraft, EntryRepository},
     entry_rich_text::normalize_entry_rich_text,
     event::{Event, EventDraft, EventParticipant, EventParticipantDraft, EventRepository},
     object_ref::{ObjectRef, ObjectRefRepository, MENTION_FIELD},
     project::{Project, ProjectDraft, ProjectRepository},
-    relation::{EntityRef, Relation, RelationDraft, RelationRepository},
+    relation::{EntityRef, EventSpan, Relation, RelationDraft, RelationRepository},
+    state_change::{ChangeKind, StateChange, StateChangeRepository},
 };
 use crate::services::{
     audit::{audit_snapshot, remap_key},
-    character_growth::list_growth_workspace,
     library::load_project_snapshot,
     references::{rewrite_documents, set_link, sync_mentions},
 };
@@ -37,14 +34,54 @@ pub struct ProjectArchive {
     /// 版本 3 新增；版本 2 的归档没有这两组数据。
     #[serde(default)]
     pub participants: Vec<EventParticipant>,
-    #[serde(default)]
-    pub trait_deltas: Vec<CharacterTraitDeltaRecord>,
+    /// 版本 5 起改为变化，只在读取旧归档时有内容。
+    #[serde(default, skip_serializing)]
+    pub trait_deltas: Vec<ArchivedTraitDelta>,
     /// 字段引用；正文引用随正文保存，不重复写出。
     #[serde(default)]
     pub links: Vec<ObjectRef>,
     /// 版本 4 新增：有意保留的检查问题。
     #[serde(default)]
     pub waivers: Vec<ArchivedWaiver>,
+    /// 版本 5 新增：事件带来的变化。
+    #[serde(default)]
+    pub changes: Vec<StateChange>,
+}
+
+/// 旧归档里的特质数值记录。
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchivedTraitDelta {
+    pub character_id: String,
+    pub source_event_id: String,
+    pub trait_name: String,
+    pub delta: f64,
+    #[serde(default)]
+    pub reason: String,
+}
+
+impl ArchivedTraitDelta {
+    fn into_change(self) -> StateChange {
+        let reason = self.reason.trim().trim_end_matches('。');
+        let before = if reason.is_empty() {
+            String::new()
+        } else {
+            format!("{reason}，")
+        };
+        StateChange {
+            id: String::new(),
+            event_id: self.source_event_id,
+            entity: EntityRef {
+                entity_type: "character".into(),
+                entity_id: self.character_id,
+            },
+            kind: ChangeKind::Trait,
+            key: self.trait_name,
+            value: String::new(),
+            target: None,
+            note: format!("{before}原数值 {:+}", (self.delta * 100.0).round() / 100.0),
+        }
+    }
 }
 
 /// 指纹取决于内容，导入后重新计算。
@@ -55,17 +92,26 @@ pub struct ArchivedWaiver {
     pub reason: String,
 }
 
-pub const ARCHIVE_VERSION: u32 = 4;
+pub const ARCHIVE_VERSION: u32 = 5;
 
 impl ProjectArchive {
     pub fn parse(json: &str) -> Result<Self, String> {
-        let archive: Self =
+        let mut archive: Self =
             serde_json::from_str(json).map_err(|error| format!("不是有效的项目归档：{error}"))?;
         if archive.version > ARCHIVE_VERSION {
             return Err(format!(
                 "归档版本 {} 高于当前支持的版本 {ARCHIVE_VERSION}，请升级 Ameya 后再导入",
                 archive.version
             ));
+        }
+        if archive.version < 5 {
+            for event in &mut archive.events {
+                event.undated = event.sort_key == 0 && event.time_label.trim().is_empty();
+            }
+            let traits = std::mem::take(&mut archive.trait_deltas);
+            archive
+                .changes
+                .extend(traits.into_iter().map(ArchivedTraitDelta::into_change));
         }
         Ok(archive)
     }
@@ -92,7 +138,8 @@ pub fn export_project(
         axioms: AxiomRepository::new(connection).list_active(project_id)?,
         relations: RelationRepository::new(connection).list_project(project_id)?,
         participants: EventRepository::new(connection).list_project_participants(project_id)?,
-        trait_deltas: list_growth_workspace(connection, project_id)?.records,
+        trait_deltas: Vec::new(),
+        changes: StateChangeRepository::new(connection).list_project(project_id)?,
         links: ObjectRefRepository::new(connection)
             .list_project(project_id)?
             .into_iter()
@@ -152,6 +199,7 @@ pub fn import_project(
             goals: character.goals,
             motivations: character.motivations,
             fears: character.fears,
+            voice: character.voice,
             faction: character.faction,
             tags: character.tags,
         })?;
@@ -168,6 +216,7 @@ pub fn import_project(
                 description: event.description,
                 time_label: event.time_label,
                 sort_key: event.sort_key,
+                undated: event.undated,
                 start_label: event.start_label,
                 end_label: event.end_label,
                 location: event.location,
@@ -204,26 +253,51 @@ pub fn import_project(
         events.replace_participants(&event_id, participants)?;
     }
 
-    let trait_deltas = CharacterTraitDeltaRepository::new(connection);
-    for record in archive.trait_deltas {
-        let (Some(character_id), Some(source_event_id)) = (
-            id_map.get(&entity_key("character", &record.character_id)),
-            id_map.get(&entity_key("event", &record.source_event_id)),
+    let mut changes: HashMap<String, Vec<StateChange>> = HashMap::new();
+    for change in archive.changes {
+        let (Some(event_id), Some(entity)) = (
+            id_map.get(&entity_key("event", &change.event_id)),
+            remap_entity_ref(change.entity, &id_map),
         ) else {
             continue;
         };
-        trait_deltas.create(CharacterTraitDeltaRecordDraft {
-            project_id: project.id.clone(),
-            character_id: character_id.clone(),
-            source_event_id: source_event_id.clone(),
-            trait_name: record.trait_name,
-            delta: record.delta,
-            reason: record.reason,
-        })?;
+        changes
+            .entry(event_id.clone())
+            .or_default()
+            .push(StateChange {
+                id: String::new(),
+                event_id: event_id.clone(),
+                entity,
+                target: change
+                    .target
+                    .and_then(|target| remap_entity_ref(target, &id_map)),
+                ..change
+            });
     }
+    for (event_id, changes) in changes {
+        StateChangeRepository::new(connection).replace(&project.id, &event_id, &changes)?;
+    }
+    let remap_span = |span: EventSpan| {
+        let [start_event_id, end_event_id] = [span.start_event_id, span.end_event_id]
+            .map(|id| id_map.get(&entity_key("event", &id?)).cloned());
+        EventSpan {
+            start_event_id,
+            end_event_id,
+        }
+    };
+    let relation_spans: Vec<_> = archive
+        .relations
+        .iter()
+        .map(|relation| remap_span(relation.span.clone()))
+        .collect();
+    let axiom_spans: Vec<_> = archive
+        .axioms
+        .iter()
+        .map(|axiom| remap_span(axiom.span.clone()))
+        .collect();
 
     let axioms = AxiomRepository::new(connection);
-    for axiom in archive.axioms {
+    for (axiom, span) in archive.axioms.into_iter().zip(axiom_spans) {
         let old_id = axiom.id;
         let source = axiom
             .source_entity_type
@@ -247,6 +321,7 @@ pub fn import_project(
             object: axiom.object,
             scope_time: axiom.scope_time,
             scope_location: axiom.scope_location,
+            span,
             certainty: axiom.certainty,
             source_entity_type,
             source_entity_id,
@@ -282,7 +357,7 @@ pub fn import_project(
     }
 
     let relations = RelationRepository::new(connection);
-    for relation in archive.relations {
+    for (relation, span) in archive.relations.into_iter().zip(relation_spans) {
         // 归档可能包含指向已删除对象的关系，新项目里没有对应对象。
         let (Some(source), Some(target)) = (
             remap_entity_ref(relation.source, &id_map),
@@ -290,7 +365,8 @@ pub fn import_project(
         ) else {
             continue;
         };
-        relations.create(RelationDraft {
+        let old_id = relation.id;
+        let created = relations.create(RelationDraft {
             project_id: project.id.clone(),
             source,
             target,
@@ -298,7 +374,9 @@ pub fn import_project(
             description: relation.description,
             confidence: relation.confidence,
             directed: relation.directed,
+            span,
         })?;
+        id_map.insert(entity_key("relation", &old_id), created.id);
     }
 
     if !archive.waivers.is_empty() {

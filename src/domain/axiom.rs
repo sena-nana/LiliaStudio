@@ -1,7 +1,10 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use super::shared::{decode_json, encode_json, new_id, now};
+use super::{
+    relation::EventSpan,
+    shared::{decode_json, encode_json, new_id, now},
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -13,6 +16,8 @@ pub struct Axiom {
     pub object: String,
     pub scope_time: String,
     pub scope_location: String,
+    #[serde(flatten)]
+    pub span: EventSpan,
     pub certainty: f64,
     pub source_entity_type: Option<String>,
     pub source_entity_id: Option<String>,
@@ -32,6 +37,8 @@ pub struct AxiomDraft {
     pub object: String,
     pub scope_time: String,
     pub scope_location: String,
+    #[serde(flatten)]
+    pub span: EventSpan,
     pub certainty: f64,
     pub source_entity_type: Option<String>,
     pub source_entity_id: Option<String>,
@@ -63,8 +70,9 @@ impl<'a> AxiomRepository<'a> {
         self.connection.execute(
             "INSERT INTO axioms
              (id, project_id, subject, predicate, object, scope_time, scope_location, certainty,
-              source_entity_type, source_entity_id, natural_language, tags_json, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+              source_entity_type, source_entity_id, natural_language, tags_json, start_event_id, end_event_id,
+              created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
             params![
                 id,
                 draft.project_id,
@@ -78,6 +86,8 @@ impl<'a> AxiomRepository<'a> {
                 draft.source_entity_id,
                 draft.natural_language,
                 tags,
+                draft.span.start_event_id,
+                draft.span.end_event_id,
                 timestamp
             ],
         )?;
@@ -92,7 +102,7 @@ impl<'a> AxiomRepository<'a> {
              SET subject = ?2, predicate = ?3, object = ?4, scope_time = ?5,
                  scope_location = ?6, certainty = ?7, source_entity_type = ?8,
                  source_entity_id = ?9, natural_language = ?10, tags_json = ?11,
-                 updated_at = ?12
+                 start_event_id = ?12, end_event_id = ?13, updated_at = ?14
              WHERE id = ?1",
             params![
                 id,
@@ -106,6 +116,8 @@ impl<'a> AxiomRepository<'a> {
                 draft.source_entity_id,
                 draft.natural_language,
                 tags,
+                draft.span.start_event_id,
+                draft.span.end_event_id,
                 now()
             ],
         )?;
@@ -135,7 +147,8 @@ impl<'a> AxiomRepository<'a> {
             .query_row(
                 "SELECT id, project_id, subject, predicate, object, scope_time, scope_location,
                         certainty, source_entity_type, source_entity_id, natural_language,
-                        tags_json, created_at, updated_at, deleted_at
+                        tags_json, created_at, updated_at, deleted_at,
+                        start_event_id, end_event_id
                  FROM axioms WHERE id = ?1",
                 params![id],
                 map_axiom,
@@ -148,7 +161,8 @@ impl<'a> AxiomRepository<'a> {
         let mut statement = self.connection.prepare(
             "SELECT id, project_id, subject, predicate, object, scope_time, scope_location,
                     certainty, source_entity_type, source_entity_id, natural_language,
-                    tags_json, created_at, updated_at, deleted_at
+                    tags_json, created_at, updated_at, deleted_at,
+                    start_event_id, end_event_id
              FROM axioms
              WHERE project_id = ?1
                AND deleted_at IS NULL
@@ -175,6 +189,10 @@ fn map_axiom(row: &rusqlite::Row<'_>) -> rusqlite::Result<Axiom> {
         object: row.get(4)?,
         scope_time: row.get(5)?,
         scope_location: row.get(6)?,
+        span: EventSpan {
+            start_event_id: row.get(15)?,
+            end_event_id: row.get(16)?,
+        },
         certainty: row.get(7)?,
         source_entity_type: row.get(8)?,
         source_entity_id: row.get(9)?,

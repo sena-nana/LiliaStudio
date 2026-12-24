@@ -366,10 +366,42 @@ impl Bench {
     }
 
     pub fn press(&mut self, key: &str, ctrl: bool) {
-        let modifiers = InputModifiers {
-            control: ctrl,
-            ..InputModifiers::default()
-        };
+        self.stroke(
+            key,
+            InputModifiers {
+                control: ctrl,
+                ..InputModifiers::default()
+            },
+        );
+    }
+
+    pub fn alt(&mut self, key: &str) {
+        self.stroke(
+            key,
+            InputModifiers {
+                alt: true,
+                ..InputModifiers::default()
+            },
+        );
+    }
+
+    /// 按 `Tab` 直到焦点落在这一行。
+    #[track_caller]
+    pub fn tab_to(&mut self, label: &str) {
+        for _ in 0..80 {
+            if self
+                .nodes()
+                .iter()
+                .any(|node| node.focused && node.label.as_deref() == Some(label))
+            {
+                return;
+            }
+            self.press("Tab", false);
+        }
+        panic!("用 Tab 到不了「{label}」");
+    }
+
+    fn stroke(&mut self, key: &str, modifiers: InputModifiers) {
         for state in [KeyState::Pressed, KeyState::Released] {
             self.host
                 .key(self.window, (key, key), state, false, modifiers, None)

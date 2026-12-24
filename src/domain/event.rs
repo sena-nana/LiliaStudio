@@ -12,6 +12,9 @@ pub struct Event {
     pub description: String,
     pub time_label: String,
     pub sort_key: i64,
+    /// 还没排进先后，不参与“截至”的计算。
+    #[serde(default)]
+    pub undated: bool,
     pub start_label: String,
     pub end_label: String,
     pub location: String,
@@ -31,6 +34,9 @@ pub struct EventDraft {
     pub description: String,
     pub time_label: String,
     pub sort_key: i64,
+    /// 还没排进先后，不参与“截至”的计算。
+    #[serde(default)]
+    pub undated: bool,
     pub start_label: String,
     pub end_label: String,
     pub location: String,
@@ -78,8 +84,8 @@ impl<'a> EventRepository<'a> {
         self.connection.execute(
             "INSERT INTO events
              (id, project_id, title, description, time_label, sort_key, start_label, end_label,
-              location, importance, outcome, tags_json, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+              location, importance, outcome, tags_json, undated, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
             params![
                 id,
                 draft.project_id,
@@ -93,6 +99,7 @@ impl<'a> EventRepository<'a> {
                 draft.importance,
                 draft.outcome,
                 tags,
+                draft.undated,
                 timestamp
             ],
         )?;
@@ -113,7 +120,7 @@ impl<'a> EventRepository<'a> {
             "UPDATE events
              SET title = ?2, description = ?3, time_label = ?4, sort_key = ?5,
                  start_label = ?6, end_label = ?7, location = ?8, importance = ?9,
-                 outcome = ?10, tags_json = ?11, updated_at = ?12
+                 outcome = ?10, tags_json = ?11, undated = ?12, updated_at = ?13
              WHERE id = ?1",
             params![
                 id,
@@ -127,6 +134,7 @@ impl<'a> EventRepository<'a> {
                 draft.importance,
                 draft.outcome,
                 tags,
+                draft.undated,
                 now()
             ],
         )?;
@@ -162,6 +170,15 @@ impl<'a> EventRepository<'a> {
         Ok(())
     }
 
+    /// 给别的事件让位置，不算修改内容。
+    pub(crate) fn set_order(&self, id: &str, sort_key: i64) -> rusqlite::Result<()> {
+        self.connection.execute(
+            "UPDATE events SET sort_key = ?2 WHERE id = ?1",
+            params![id, sort_key],
+        )?;
+        Ok(())
+    }
+
     pub fn restore(&self, id: &str) -> rusqlite::Result<()> {
         self.connection.execute(
             "UPDATE events SET deleted_at = NULL, updated_at = ?2 WHERE id = ?1",
@@ -175,7 +192,7 @@ impl<'a> EventRepository<'a> {
             .query_row(
                 "SELECT id, project_id, title, description, time_label, sort_key, start_label,
                         end_label, location, importance, outcome, tags_json, created_at,
-                        updated_at, deleted_at
+                        updated_at, deleted_at, undated
                  FROM events WHERE id = ?1",
                 params![id],
                 map_event,
@@ -187,10 +204,10 @@ impl<'a> EventRepository<'a> {
         let mut statement = self.connection.prepare(
             "SELECT id, project_id, title, description, time_label, sort_key, start_label,
                     end_label, location, importance, outcome, tags_json, created_at,
-                    updated_at, deleted_at
+                    updated_at, deleted_at, undated
              FROM events
              WHERE project_id = ?1 AND deleted_at IS NULL
-             ORDER BY sort_key ASC, updated_at DESC",
+             ORDER BY undated, sort_key, created_at, id",
         )?;
         let events = statement
             .query_map(params![project_id], map_event)?
@@ -257,6 +274,7 @@ fn map_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
         description: row.get(3)?,
         time_label: row.get(4)?,
         sort_key: row.get(5)?,
+        undated: row.get(15)?,
         start_label: row.get(6)?,
         end_label: row.get(7)?,
         location: row.get(8)?,

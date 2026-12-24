@@ -154,6 +154,7 @@ fn refinement(ui: Ui, shelf: &Shelf, all: Computed<Vec<ObjectRow>>) -> impl Into
         Kind::Axiom => ("全部地点", "最近修改"),
     };
     let facets = options(every, |row| vec![&row.facet]);
+    let conditions = options("全部状况", |row| vec![&row.condition]);
     let tags = options("全部标签", |row| {
         row.tags.iter().map(String::as_str).collect()
     });
@@ -168,6 +169,9 @@ fn refinement(ui: Ui, shelf: &Shelf, all: Computed<Vec<ObjectRow>>) -> impl Into
                 .children(line_input("关键词", "名称或内容", ui.filter)),
             when(several(facets), move || {
                 picker(name, tabler::FILTER, move || facets.get(), ui.facet)
+            }),
+            when(several(conditions), move || {
+                picker("状况", tabler::HEARTBEAT, move || conditions.get(), ui.condition)
             }),
             when(several(tags), move || {
                 picker("标签", tabler::TAG, move || tags.get(), ui.tag)

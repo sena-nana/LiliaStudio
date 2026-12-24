@@ -12,13 +12,15 @@ use crate::domain::{
     entry_rich_text::{entry_rich_text_to_plain_text, rewrite_mentions},
     event::{EventDraft, EventParticipantDraft, EventRepository},
     object_ref::{FieldLink, ObjectRef, ObjectRefRepository, MENTION_FIELD},
-    relation::EntityRef,
+    relation::{EntityRef, EventSpan},
     shared::{decode_json, encode_json, new_id, now, timestamp},
+    state_change::{StateChange, StateChangeRepository},
 };
 
 use super::{
     references::{replace_links, set_link, sync_object},
     search::load_entity_title,
+    timeline::describe,
 };
 
 /// 这段时间内的连续修改合并为一个版本。
@@ -30,7 +32,11 @@ const KEPT_VERSIONS: i64 = 100;
 pub enum ObjectContent {
     Entry(EntryDraft),
     Character(CharacterDraft),
-    Event(EventDraft, Vec<EventParticipantDraft>),
+    Event(
+        EventDraft,
+        Vec<EventParticipantDraft>,
+        #[serde(default)] Vec<StateChange>,
+    ),
     Axiom(AxiomDraft),
 }
 
@@ -141,7 +147,7 @@ pub fn edit_reversibly(
     )
 }
 
-/// 去掉一个对象里对 `target` 的全部引用：正文和字段保留文字，参与记录移除。
+/// 去掉一个对象里对 `target` 的全部引用：正文和字段保留文字，它的参与和变化移除。
 pub fn drop_references(
     connection: &Connection,
     entity: &EntityRef,
@@ -157,11 +163,21 @@ pub fn drop_references(
                 *document = rewritten;
             }
         }
-        if let ObjectContent::Event(_, participants) = &mut snapshot.content {
-            participants.retain(|participant| {
-                participant.entity_type != target.entity_type
-                    || participant.entity_id != target.entity_id
-            });
+        match &mut snapshot.content {
+            ObjectContent::Event(_, participants, changes) => {
+                participants.retain(|participant| {
+                    participant.entity_type != target.entity_type
+                        || participant.entity_id != target.entity_id
+                });
+                changes.retain(|change| change.entity != *target);
+                for change in changes {
+                    change.target.take_if(|linked| linked == target);
+                }
+            }
+            ObjectContent::Axiom(rule) if target.entity_type == "event" => {
+                rule.span.forget(&target.entity_id);
+            }
+            _ => {}
         }
     })
 }
@@ -412,6 +428,7 @@ fn capture(
                 goals: item.goals,
                 motivations: item.motivations,
                 fears: item.fears,
+                voice: item.voice,
                 faction: item.faction,
                 tags: item.tags,
             };
@@ -426,9 +443,8 @@ fn capture(
             match events.get(id)? {
                 Some(item) => {
                     let participants = events
-                        .list_project_participants(&item.project_id)?
+                        .list_participants(id)?
                         .into_iter()
-                        .filter(|participant| participant.event_id == *id)
                         .map(|participant| EventParticipantDraft {
                             entity_type: participant.entity_type,
                             entity_id: participant.entity_id,
@@ -441,6 +457,7 @@ fn capture(
                         description: item.description,
                         time_label: item.time_label,
                         sort_key: item.sort_key,
+                        undated: item.undated,
                         start_label: item.start_label,
                         end_label: item.end_label,
                         location: item.location,
@@ -450,7 +467,11 @@ fn capture(
                     };
                     Some((
                         item.project_id,
-                        ObjectContent::Event(draft, participants),
+                        ObjectContent::Event(
+                            draft,
+                            participants,
+                            StateChangeRepository::new(connection).list_event(id)?,
+                        ),
                         item.updated_at,
                     ))
                 }
@@ -465,6 +486,7 @@ fn capture(
                 object: item.object,
                 scope_time: item.scope_time,
                 scope_location: item.scope_location,
+                span: item.span,
                 certainty: item.certainty,
                 source_entity_type: item.source_entity_type,
                 source_entity_id: item.source_entity_id,
@@ -509,8 +531,9 @@ impl ObjectContent {
                 &mut item.goals,
                 &mut item.motivations,
                 &mut item.fears,
+                &mut item.voice,
             ],
-            Self::Event(item, _) => vec![&mut item.description, &mut item.outcome],
+            Self::Event(item, ..) => vec![&mut item.description, &mut item.outcome],
             Self::Axiom(item) => vec![&mut item.natural_language],
         }
     }
@@ -547,7 +570,11 @@ impl ObjectContent {
         let (project_id, entity_id) = match self {
             Self::Entry(draft) => save!(EntryRepository, draft),
             Self::Character(draft) => save!(CharacterRepository, draft),
-            Self::Event(draft, participants) => save!(EventRepository, draft, participants),
+            Self::Event(draft, participants, changes) => {
+                let saved = save!(EventRepository, draft, participants);
+                StateChangeRepository::new(connection).replace(&saved.0, &saved.1, &changes)?;
+                saved
+            }
             Self::Axiom(draft) => save!(AxiomRepository, draft),
         };
         Ok((project_id, EntityRef { entity_id, ..kind }))
@@ -608,8 +635,9 @@ fn fields(connection: &Connection, snapshot: &ObjectSnapshot) -> rusqlite::Resul
             rich("目标", &item.goals),
             rich("恐惧", &item.fears),
             rich("外貌", &item.appearance),
+            rich("语气", &item.voice),
         ],
-        ObjectContent::Event(item, participants) => {
+        ObjectContent::Event(item, participants, changes) => {
             let mut names = Vec::new();
             for participant in participants {
                 let title = load_entity_title(
@@ -630,7 +658,14 @@ fn fields(connection: &Connection, snapshot: &ObjectSnapshot) -> rusqlite::Resul
                 plain("地点", &item.location),
                 plain("开始", &item.start_label),
                 plain("结束", &item.end_label),
-                plain("时间线顺序", &item.sort_key.to_string()),
+                Field {
+                    text: if item.undated {
+                        "还没排时间".into()
+                    } else {
+                        item.sort_key.to_string()
+                    },
+                    ..plain("先后", &format!("{} {}", item.undated, item.sort_key))
+                },
                 plain("重要度", &item.importance.to_string()),
                 list("标签", &item.tags),
                 Field {
@@ -640,6 +675,24 @@ fn fields(connection: &Connection, snapshot: &ObjectSnapshot) -> rusqlite::Resul
                 },
                 rich("经过", &item.description),
                 rich("结果", &item.outcome),
+                Field {
+                    label: "变化",
+                    raw: encode_json(changes)?,
+                    text: changes
+                        .iter()
+                        .map(|change| {
+                            let entity = &change.entity;
+                            let name = load_entity_title(
+                                connection,
+                                &entity.entity_type,
+                                &entity.entity_id,
+                            )?
+                            .unwrap_or_else(|| "已删除的对象".into());
+                            Ok(describe(change, &name))
+                        })
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                        .join("\n"),
+                },
             ]
         }
         ObjectContent::Axiom(item) => vec![
@@ -648,6 +701,10 @@ fn fields(connection: &Connection, snapshot: &ObjectSnapshot) -> rusqlite::Resul
             plain("宾语", &item.object),
             rich("说明", &item.natural_language),
             plain("适用时间", &item.scope_time),
+            Field {
+                raw: encode_json(&item.span)?,
+                ..plain("起止事件", &span_text(connection, &item.span)?)
+            },
             plain("适用地点", &item.scope_location),
             plain(
                 "确定度",
@@ -675,4 +732,20 @@ fn fields(connection: &Connection, snapshot: &ObjectSnapshot) -> rusqlite::Resul
         text: links.join("、"),
     });
     Ok(fields)
+}
+
+/// “从「甲」开始，到「乙」为止”；不限时为空。
+fn span_text(connection: &Connection, span: &EventSpan) -> rusqlite::Result<String> {
+    let mut parts = Vec::new();
+    for (id, before, after) in [
+        (&span.start_event_id, "从", "开始"),
+        (&span.end_event_id, "到", "为止"),
+    ] {
+        if let Some(id) = id {
+            let title = load_entity_title(connection, "event", id)?
+                .unwrap_or_else(|| "已删除的事件".into());
+            parts.push(format!("{before}「{title}」{after}"));
+        }
+    }
+    Ok(parts.join("，"))
 }

@@ -684,17 +684,119 @@ fn a_daily_backup_restores_every_project() {
 }
 
 #[test]
-fn deleting_a_trait_record_asks_first() {
+fn a_recorded_change_shows_in_the_state_and_can_be_undone() {
+    let mut bench = Bench::sample();
+    bench.open("角色", "罗恩");
+    bench.assert_sees("被停职");
+    bench.menu("记录变化");
+    bench
+        .ui()
+        .change
+        .update(|form| form.event = Some(event_id(&bench, "饥荒之夜")));
+    bench.fill("变成什么状况", "重获信任");
+    bench.click("保存变化");
+    bench.assert_sees("重获信任");
+    let recorded = bench.stored().changes.len();
+
+    bench.open("事件", "饥荒之夜");
+    bench.click("删除变化");
+    assert_eq!(bench.stored().changes.len(), recorded - 1);
+    bench.click("撤销");
+    assert_eq!(bench.stored().changes.len(), recorded);
+}
+
+fn event_id(bench: &Bench, title: &str) -> String {
+    let events = bench.library().events;
+    events
+        .into_iter()
+        .find(|event| event.title == title)
+        .unwrap()
+        .id
+}
+
+fn look_at(bench: &mut Bench, event: &str) {
+    let id = event_id(bench, event);
+    bench.ui().moment.set(Some(id.as_str().into()));
+    bench.settle();
+}
+
+#[test]
+fn looking_back_shows_that_time_and_is_read_only() {
+    let mut bench = Bench::sample();
+    bench.open("角色", "艾琳");
+    bench.assert_sees("在银港。");
+    bench.assert_sees("添加关系");
+    look_at(&mut bench, "矿脉失窃");
+    bench.assert_sees("正在看「矿脉失窃」之后的艾琳");
+    bench.assert_sees("守夜人的代理指挥。");
+    for gone in ["在银港。", "添加关系", "记录变化"] {
+        assert!(!bench.sees(gone), "{gone}");
+    }
+    bench.click("回到现在");
+    bench.assert_sees("在银港。");
+    bench.click("守夜人的代理指挥，");
+    assert_eq!(
+        bench.ui().current().unwrap().entity_id,
+        event_id(&bench, "矿脉失窃")
+    );
+}
+
+fn order(bench: &Bench) -> Vec<String> {
+    let library = bench.stored();
+    ameya_core::services::timeline::Timeline::new(&library)
+        .events()
+        .iter()
+        .map(|event| event.title.clone())
+        .collect()
+}
+
+#[test]
+fn the_timeline_follows_one_person_and_reorders_from_the_keyboard() {
+    let mut bench = Bench::sample();
+    bench.press("2", true);
+    let before = order(&bench);
+    assert_eq!(bench.rows(), before);
+    bench.tab_to(&before[0]);
+    bench.alt("ArrowDown");
+    let after = order(&bench);
+    assert_eq!((&after[0], &after[1]), (&before[1], &before[0]));
+    bench.tab_to(&before[0]);
+    bench.alt("ArrowUp");
+    assert_eq!(order(&bench), before);
+
+    let erin = bench.library().characters;
+    let ron = erin.iter().find(|item| item.name == "罗恩").unwrap();
+    bench
+        .ui()
+        .timeline_who
+        .set(Some(format!("character:{}", ron.id).into()));
+    bench.settle();
+    assert!(bench.rows().len() < before.len());
+    bench.assert_sees("被停职");
+}
+
+#[test]
+fn an_event_can_leave_the_order() {
+    let mut bench = Bench::sample();
+    bench.open("事件", "饥荒之夜");
+    bench.menu("属性");
+    bench.click("先后");
+    bench.click("还没排时间");
+    assert!(!order(&bench).contains(&"饥荒之夜".into()));
+    bench.open("角色", "艾琳");
+    assert!(!bench.sees("在银港。"));
+    bench.press("2", true);
+    bench.assert_sees("还没排时间");
+}
+
+#[test]
+fn characters_are_found_by_what_happened_to_them() {
     let mut bench = Bench::sample();
     bench.click("角色");
-    bench.click("艾琳");
-    let records = bench.stored().growth.records.len();
-    bench.click("删除「责任感 +0.3」");
-    bench.click("取消");
-    assert_eq!(bench.stored().growth.records.len(), records);
-    bench.click("删除「责任感 +0.3」");
-    bench.click("删除");
-    assert_eq!(bench.stored().growth.records.len(), records - 1);
+    bench.click("筛选和排序");
+    bench.click("状况");
+    bench.click("被停职");
+    assert_eq!(bench.rows(), ["罗恩"]);
 }
 
 #[test]

@@ -19,6 +19,34 @@ impl EntityRef {
     }
 }
 
+/// 从哪个事件开始，到哪个事件为止；空表示不限。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct EventSpan {
+    pub start_event_id: Option<String>,
+    pub end_event_id: Option<String>,
+}
+
+impl EventSpan {
+    pub fn is_open(&self) -> bool {
+        self.start_event_id.is_none() && self.end_event_id.is_none()
+    }
+
+    pub fn mentions(&self, event_id: &str) -> bool {
+        [&self.start_event_id, &self.end_event_id]
+            .into_iter()
+            .any(|id| id.as_deref() == Some(event_id))
+    }
+
+    pub(crate) fn forget(&mut self, event_id: &str) {
+        for id in [&mut self.start_event_id, &mut self.end_event_id] {
+            if id.as_deref() == Some(event_id) {
+                *id = None;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Relation {
@@ -30,6 +58,8 @@ pub struct Relation {
     pub description: String,
     pub confidence: f64,
     pub directed: bool,
+    #[serde(flatten)]
+    pub span: EventSpan,
     pub created_at: String,
     pub updated_at: String,
     pub deleted_at: Option<String>,
@@ -45,6 +75,8 @@ pub struct RelationDraft {
     pub description: String,
     pub confidence: f64,
     pub directed: bool,
+    #[serde(flatten)]
+    pub span: EventSpan,
 }
 
 pub struct RelationRepository<'a> {
@@ -62,8 +94,9 @@ impl<'a> RelationRepository<'a> {
         self.connection.execute(
             "INSERT INTO relations
              (id, project_id, source_type, source_id, target_type, target_id, relation_type,
-              description, confidence, directed, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+              description, confidence, directed, start_event_id, end_event_id,
+              created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
             params![
                 id,
                 draft.project_id,
@@ -75,6 +108,8 @@ impl<'a> RelationRepository<'a> {
                 draft.description,
                 draft.confidence,
                 draft.directed as i64,
+                draft.span.start_event_id,
+                draft.span.end_event_id,
                 timestamp
             ],
         )?;
@@ -87,7 +122,8 @@ impl<'a> RelationRepository<'a> {
             "UPDATE relations
              SET source_type = ?2, source_id = ?3, target_type = ?4, target_id = ?5,
                  relation_type = ?6, description = ?7, confidence = ?8,
-                 directed = ?9, updated_at = ?10
+                 directed = ?9, start_event_id = ?10, end_event_id = ?11,
+                 updated_at = ?12
              WHERE id = ?1",
             params![
                 id,
@@ -99,6 +135,8 @@ impl<'a> RelationRepository<'a> {
                 draft.description,
                 draft.confidence,
                 draft.directed as i64,
+                draft.span.start_event_id,
+                draft.span.end_event_id,
                 now()
             ],
         )?;
@@ -126,7 +164,8 @@ impl<'a> RelationRepository<'a> {
     pub fn get(&self, id: &str) -> rusqlite::Result<Option<Relation>> {
         let mut statement = self.connection.prepare(
             "SELECT id, project_id, source_type, source_id, target_type, target_id, relation_type,
-                    description, confidence, directed, created_at, updated_at, deleted_at
+                    description, confidence, directed, created_at, updated_at, deleted_at,
+                    start_event_id, end_event_id
              FROM relations WHERE id = ?1",
         )?;
         let mut rows = statement.query(params![id])?;
@@ -140,7 +179,8 @@ impl<'a> RelationRepository<'a> {
     pub fn list_backlinks(&self, target: &EntityRef) -> rusqlite::Result<Vec<Relation>> {
         let mut statement = self.connection.prepare(
             "SELECT id, project_id, source_type, source_id, target_type, target_id, relation_type,
-                    description, confidence, directed, created_at, updated_at, deleted_at
+                    description, confidence, directed, created_at, updated_at, deleted_at,
+                    start_event_id, end_event_id
              FROM relations
              WHERE target_type = ?1 AND target_id = ?2 AND deleted_at IS NULL
              ORDER BY updated_at DESC",
@@ -155,7 +195,8 @@ impl<'a> RelationRepository<'a> {
     pub fn list_linked(&self, entity: &EntityRef) -> rusqlite::Result<Vec<Relation>> {
         let mut statement = self.connection.prepare(
             "SELECT id, project_id, source_type, source_id, target_type, target_id, relation_type,
-                    description, confidence, directed, created_at, updated_at, deleted_at
+                    description, confidence, directed, created_at, updated_at, deleted_at,
+                    start_event_id, end_event_id
              FROM relations
              WHERE deleted_at IS NULL
                AND ((source_type = ?1 AND source_id = ?2) OR (target_type = ?1 AND target_id = ?2))",
@@ -166,10 +207,33 @@ impl<'a> RelationRepository<'a> {
         relations
     }
 
+    /// 从这个事件开始或到它为止的关系。
+    pub fn list_bounded(&self, event_id: &str) -> rusqlite::Result<Vec<Relation>> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, project_id, source_type, source_id, target_type, target_id, relation_type,
+                    description, confidence, directed, created_at, updated_at, deleted_at,
+                    start_event_id, end_event_id
+             FROM relations
+             WHERE deleted_at IS NULL AND (start_event_id = ?1 OR end_event_id = ?1)",
+        )?;
+        let relations = statement.query_map([event_id], map_relation)?.collect();
+        relations
+    }
+
+    pub fn set_span(&self, id: &str, span: &EventSpan) -> rusqlite::Result<()> {
+        self.connection.execute(
+            "UPDATE relations SET start_event_id = ?2, end_event_id = ?3, updated_at = ?4
+             WHERE id = ?1",
+            params![id, span.start_event_id, span.end_event_id, now()],
+        )?;
+        Ok(())
+    }
+
     pub fn list_project(&self, project_id: &str) -> rusqlite::Result<Vec<Relation>> {
         let mut statement = self.connection.prepare(
             "SELECT id, project_id, source_type, source_id, target_type, target_id, relation_type,
-                    description, confidence, directed, created_at, updated_at, deleted_at
+                    description, confidence, directed, created_at, updated_at, deleted_at,
+                    start_event_id, end_event_id
              FROM relations
              WHERE project_id = ?1 AND deleted_at IS NULL
              ORDER BY updated_at DESC",
@@ -197,6 +261,10 @@ fn map_relation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Relation> {
         description: row.get(7)?,
         confidence: row.get(8)?,
         directed: row.get::<_, i64>(9)? != 0,
+        span: EventSpan {
+            start_event_id: row.get(13)?,
+            end_event_id: row.get(14)?,
+        },
         created_at: row.get(10)?,
         updated_at: row.get(11)?,
         deleted_at: row.get(12)?,

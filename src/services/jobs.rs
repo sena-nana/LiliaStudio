@@ -59,6 +59,9 @@ pub enum JobInput {
         template_id: Option<String>,
         #[serde(default)]
         target: Option<EntityRef>,
+        /// 只用到这个事件为止的资料。
+        #[serde(default)]
+        as_of: Option<String>,
     },
     Simulation {
         scenario: String,
@@ -101,6 +104,7 @@ impl AiJob {
                 question: self.input_summary.clone(),
                 template_id: None,
                 target: None,
+                as_of: None,
             });
         }
         serde_json::from_str(&self.input_json).map_err(|error| format!("任务输入无法解析：{error}"))

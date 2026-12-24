@@ -208,6 +208,7 @@ fn undo_keeps_what_was_written_after_accepting() {
                 goals: sela.goals,
                 motivations: sela.motivations,
                 fears: sela.fears,
+                voice: String::new(),
                 faction: sela.faction,
                 tags: sela.tags,
             },
